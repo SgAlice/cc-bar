@@ -265,22 +265,37 @@ enum QuotaCycleStore {
         _ payload: QuotaCyclePayload,
         to accountKey: String
     ) -> QuotaCyclePayload {
-        let legacyKey = "claude:primary"
-        guard accountKey != legacyKey else { return payload }
+        migratingClaudeAccountKey(payload, from: "claude:primary", to: accountKey, cleanupOverlap: false)
+    }
+
+    /// 将同一 Claude 账号在旧键（`claude:primary` 或回退期的 `claude:primary:uuid:...`）
+    /// 下的周期与账号段合并到目标键。保留原 cycle / segment ID，避免既有 rollup 断链；
+    /// 从 `uuid:` 键合并回邮箱键时同步整理跨键交接处的重叠周期片段。
+    nonisolated static func migratingClaudeAccountKey(
+        _ payload: QuotaCyclePayload,
+        from sourceKey: String,
+        to targetKey: String,
+        cleanupOverlap: Bool = true
+    ) -> QuotaCyclePayload {
+        guard sourceKey != targetKey else { return payload }
         var next = payload
+        var changed = false
         for index in next.records.indices
             where next.records[index].app == .claude
-                && next.records[index].accountKey == legacyKey
+                && next.records[index].accountKey == sourceKey
         {
-            next.records[index].accountKey = accountKey
+            next.records[index].accountKey = targetKey
+            changed = true
         }
         for index in next.accountSegments.indices
             where next.accountSegments[index].app == .claude
-                && next.accountSegments[index].accountKey == legacyKey
+                && next.accountSegments[index].accountKey == sourceKey
         {
-            next.accountSegments[index].accountKey = accountKey
+            next.accountSegments[index].accountKey = targetKey
+            changed = true
         }
-        return next
+        guard changed else { return payload }
+        return cleanupOverlap ? cleaningUpLegacyPayload(next) : next
     }
 
     /// 历史数据可能因 reset_at 漂移产生同一周期的重复记录：
@@ -515,6 +530,18 @@ enum QuotaCycleStore {
         return result
     }
 
+    /// Antigravity 周期统计只接入的 Gemini 共享池。
+    nonisolated static let antigravityTrackedLimitIDs: Set<String> = ["gemini-5h", "gemini-weekly"]
+
+    /// 参与周期记录的窗口。Antigravity 按 id 取 Gemini 共享池：账号含 Argon 时
+    /// primary / secondary 槽位会错开，不能按槽位读取。
+    nonisolated private static func trackedLimits(in snapshot: QuotaSnapshot, app: UsageApp) -> [QuotaLimit] {
+        if app == .antigravity {
+            return snapshot.allLimits.filter { antigravityTrackedLimitIDs.contains($0.id) }
+        }
+        return [snapshot.primaryLimit, snapshot.secondaryLimit].compactMap { $0 }
+    }
+
     /// 只记录主账号的标准 5 小时 / 周窗口；导入账号和模型专项窗口由调用方排除。
     nonisolated static func record(
         payload: QuotaCyclePayload,
@@ -531,7 +558,7 @@ enum QuotaCycleStore {
             app: app,
             sampledAt: sampledAt
         )
-        let limits = [snapshot.primaryLimit, snapshot.secondaryLimit].compactMap { $0 }
+        let limits = trackedLimits(in: snapshot, app: app)
         // 不按 is_active 过滤：is_active 只表示「当前哪个限制在起约束作用」，
         // 非当前约束的窗口（如 5 小时未满时的 weekly）同样返回有效的 percent / resets_at，
         // 过滤会导致周期记录停更，页面停留在旧值。
@@ -543,6 +570,9 @@ enum QuotaCycleStore {
 
             let startAt = scheduledEndAt.addingTimeInterval(-TimeInterval(seconds))
             let usedPercent = normalizedPercent(limit.window.usedPercent)
+            // Antigravity 未消耗的池子 resetTime 等于「采样时刻 + 窗口时长」，每次刷新都顺延，
+            // 写入会不断生成假周期；有用量后服务端才锁定 resetTime，此时再建周期。
+            if app == .antigravity, usedPercent <= 0 { continue }
             let boundaryQuality: QuotaCycleBoundaryQuality = limit.window.windowSeconds == nil
                 ? .inferred
                 : .observed
@@ -816,6 +846,98 @@ enum QuotaCycleStore {
             startAt: startAt,
             endAt: nil
         ))
+    }
+
+    /// 基于近 15 天内被 5H 监控覆盖的周周期，以周期内各额度段的精确浮点净消耗估算
+    /// 1 个周额度相当于多少个 5 小时额度。周期内允许小幅回升（如 Antigravity 滑动回补），
+    /// 只取净消耗而非反复计扣，并排除 5H 尚未接入前就已开始消耗的过渡周周期。
+    nonisolated static func weeklyToFiveHourRatio(
+        payload: QuotaCyclePayload,
+        accountKey: String,
+        now: Date = Date(),
+        minimumWeeklyConsumedPercent: Double = 5
+    ) -> WeeklyToFiveHourRatio? {
+        let fiveHourCycles = payload.records
+            .filter { $0.accountKey == accountKey && $0.limitKind == .fiveHour }
+            .sorted { $0.startAt < $1.startAt }
+        let weeklyCycles = payload.records
+            .filter { $0.accountKey == accountKey && $0.limitKind == .weekly }
+            .sorted { $0.startAt < $1.startAt }
+        guard let earliestFiveHourSampleAt = fiveHourCycles.map({ $0.firstSampleAt ?? $0.startAt }).min(),
+              !weeklyCycles.isEmpty
+        else { return nil }
+
+        let fiveHourWindowSeconds: TimeInterval = 5 * 60 * 60
+        let recentCutoff = now.addingTimeInterval(-15 * 24 * 60 * 60)
+
+        let coveredWeeklies = weeklyCycles.filter { weekly in
+            let lastSeenAt = weekly.lastSampleAt ?? weekly.endAt
+            guard lastSeenAt >= recentCutoff else { return false }
+            let initialBaseline = weekly.allowanceSegments
+                .first(where: { $0.startReason == .initial })?
+                .baselineUsedPercent ?? 0
+            // 早期周期以 0% 基线起算且起点早于 5H 首次采样超过 1 个 5H 窗口，
+            // 说明前半段缺少 5H 追踪（如升级前已有周耗），跳过以免单侧数据拉低比值。
+            return initialBaseline > 0
+                || weekly.startAt >= earliestFiveHourSampleAt.addingTimeInterval(-fiveHourWindowSeconds)
+        }
+        guard !coveredWeeklies.isEmpty else { return nil }
+
+        var totalFiveHour = 0.0
+        var totalWeekly = 0.0
+        var claimedFiveHourIDs = Set<String>()
+
+        for weekly in coveredWeeklies {
+            let matchingFiveHours = fiveHourCycles.filter { fiveHour in
+                guard !claimedFiveHourIDs.contains(fiveHour.id) else { return false }
+                let midpoint = fiveHour.startAt.addingTimeInterval(
+                    fiveHour.endAt.timeIntervalSince(fiveHour.startAt) / 2
+                )
+                return midpoint >= weekly.startAt && midpoint < weekly.endAt
+            }
+            guard !matchingFiveHours.isEmpty else { continue }
+            for fiveHour in matchingFiveHours {
+                claimedFiveHourIDs.insert(fiveHour.id)
+                totalFiveHour += netConsumedPercent(of: fiveHour)
+            }
+            totalWeekly += netConsumedPercent(of: weekly)
+        }
+
+        guard totalFiveHour > 0, totalWeekly >= minimumWeeklyConsumedPercent else {
+            return nil
+        }
+
+        let ratio = totalFiveHour / totalWeekly
+        guard ratio > 0.5, ratio < 100 else { return nil }
+
+        return WeeklyToFiveHourRatio(
+            ratio: ratio,
+            fiveHourConsumedPercent: Int(totalFiveHour.rounded()),
+            weeklyConsumedPercent: Int(totalWeekly.rounded())
+        )
+    }
+
+    /// 单个周期的净消耗百分比：初始段（若旧迁移残留多条 initial 只取最大值）与后续
+    /// extraReset 段各自以 `endUsed - baselineUsedPercent` 计算，末段取 `latestUsedPercent`
+    /// 以抵消周期内回升，已结束的前序段取被重置前达到的 `maximumUsedPercent`。
+    nonisolated private static func netConsumedPercent(of record: QuotaCycleRecord) -> Double {
+        guard !record.allowanceSegments.isEmpty else {
+            return max(0, record.latestUsedPercent)
+        }
+        var initialMax = 0.0
+        var extraResetTotal = 0.0
+        let lastIndex = record.allowanceSegments.index(before: record.allowanceSegments.endIndex)
+        for (index, segment) in record.allowanceSegments.enumerated() {
+            let endUsed = index == lastIndex ? segment.latestUsedPercent : segment.maximumUsedPercent
+            let consumed = max(0, endUsed - segment.baselineUsedPercent)
+            switch segment.startReason {
+            case .initial:
+                initialMax = max(initialMax, consumed)
+            case .extraReset:
+                extraResetTotal += consumed
+            }
+        }
+        return initialMax + extraResetTotal
     }
 
     nonisolated static func fileURL() -> URL {

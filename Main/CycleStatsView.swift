@@ -1,12 +1,13 @@
 import Charts
 import SwiftUI
 
-/// 额度页「额度用满预估」：Codex / Claude × 5 小时 / 周的周期卡，宽画布一行四张。
+/// 额度页「额度用满预估」：Codex / Claude / Antigravity（Gemini 共享池）× 5 小时 / 周的周期卡，
+/// 宽画布一行最多四张。
 /// 区块自带标题与一句口径说明，便于单独截图分享；卡内不写解释。
 /// 进度条显示服务端返回的额度已用比例，条色与「N%」统一按剩余额度着色。
 struct QuotaCycleCardsSection: View {
     @Environment(AppState.self) private var appState
-    /// 受侧栏服务筛选约束：全部 → Codex + Claude；单选时只含该服务。
+    /// 受侧栏服务筛选约束：全部 → 已启用的 Codex / Claude / Antigravity；单选时只含该服务。
     let apps: [UsageApp]
     let isWide: Bool
 
@@ -45,7 +46,7 @@ struct QuotaCycleCardsSection: View {
             LazyVGrid(
                 columns: Array(
                     repeating: GridItem(.flexible(), spacing: 12, alignment: .top),
-                    count: isWide ? max(1, cards.count) : min(2, max(1, cards.count))
+                    count: isWide ? min(4, max(1, cards.count)) : min(2, max(1, cards.count))
                 ),
                 alignment: .leading,
                 spacing: 12
@@ -94,7 +95,7 @@ struct QuotaCycleCardsSection: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 4) {
                     ServiceTile(app: app, size: 12)
-                    Text("\(app.displayName) · \(cycleKindShort(kind))")
+                    Text(cycleCardTitle(app: app, kind: kind))
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -113,11 +114,28 @@ struct QuotaCycleCardsSection: View {
                         .monospacedDigit()
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
-                    Text(fullUseCaption(summary))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
+                    HStack(spacing: 6) {
+                        Text(fullUseCaption(summary))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        if kind == .weekly, let ratio = weeklyToFiveHourRatio(app: app) {
+                            Spacer(minLength: 4)
+                            Text(tr(
+                                String(format: "≈ %.1f× 5h", ratio.ratio),
+                                String(format: "≈ %.1f× 5H", ratio.ratio)
+                            ))
+                            .font(.system(size: 10, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(.primary.opacity(0.06), in: Capsule())
+                            .lineLimit(1)
+                            .help(weeklyRatioTooltip(ratio: ratio, remainingWeeklyPercent: 100 - usedPercent))
+                        }
+                    }
                 }
             }
 
@@ -157,7 +175,7 @@ struct QuotaCycleCardsSection: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
                 ServiceTile(app: app, size: 12)
-                Text("\(app.displayName) · \(cycleKindShort(kind))")
+                Text(cycleCardTitle(app: app, kind: kind))
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -221,12 +239,7 @@ struct QuotaCycleCardsSection: View {
         kind: QuotaLimitKind,
         app: UsageApp?
     ) -> [CycleUsageSummary] {
-        appState.usageService.cycleAggregator.summaries(
-            cycles: appState.quotaCycles.records,
-            kind: kind,
-            app: app,
-            otherAgentSources: SettingsStore.shared.enabledCodexSubscriptionSources
-        )
+        appState.cycleSummaries(kind: kind, app: app)
     }
 
     private func accountKey(for app: UsageApp) -> String? {
@@ -236,9 +249,61 @@ struct QuotaCycleCardsSection: View {
     private func hasAccount(_ app: UsageApp) -> Bool {
         accountKey(for: app) != nil
     }
+
+    private func weeklyToFiveHourRatio(app: UsageApp) -> WeeklyToFiveHourRatio? {
+        guard let accountKey = accountKey(for: app) else { return nil }
+        return QuotaCycleStore.weeklyToFiveHourRatio(
+            payload: appState.quotaCycles,
+            accountKey: accountKey
+        ) ?? QuotaHistoryStore.weeklyToFiveHourRatio(
+            payload: appState.quotaHistory,
+            accountKey: accountKey
+        )
+    }
+
+    private func weeklyRatioTooltip(
+        ratio: WeeklyToFiveHourRatio,
+        remainingWeeklyPercent: Double
+    ) -> String {
+        let remainingIn5H = max(0, remainingWeeklyPercent) / 100.0 * ratio.ratio
+        return tr(
+            String(
+                format: "1 weekly quota ≈ %.1f× 5-hour quota (from recent official percentage deltas: 5h -%d%%, weekly -%d%%). Remaining weekly quota ≈ %.1f× 5h.",
+                ratio.ratio,
+                ratio.fiveHourConsumedPercent,
+                ratio.weeklyConsumedPercent,
+                remainingIn5H
+            ),
+            String(
+                format: "1 周额度 ≈ %.1f 个 5 小时额度（按近期官方百分比累计消耗计算：5H 累计 -%d%%，周累计 -%d%%）。当前剩余周额度约合 %.1f 个 5 小时额度。",
+                ratio.ratio,
+                ratio.fiveHourConsumedPercent,
+                ratio.weeklyConsumedPercent,
+                remainingIn5H
+            )
+        )
+    }
 }
 
 private extension AppState {
+    /// 周期卡与历史周期共用的汇总，含 agy 插件对话库归入 Antigravity 周期的用量。
+    func cycleSummaries(kind: QuotaLimitKind, app: UsageApp?, now: Date = Date()) -> [CycleUsageSummary] {
+        let bridge = usageService.antigravityBridge
+        return usageService.cycleAggregator.summaries(
+            cycles: quotaCycles.records,
+            kind: kind,
+            app: app,
+            otherAgentSourcesByApp: SettingsStore.shared.enabledCycleSubscriptionSourcesByApp,
+            bridgeBuckets: app == nil || app == .antigravity
+                ? bridge.cycleBuckets(
+                    cycles: quotaCycles.records, kind: kind, accountSegments: quotaCycles.accountSegments
+                )
+                : [],
+            bridgeCoverageStart: bridge.coverageStart,
+            now: now
+        )
+    }
+
     /// 额度周期归属的主账号；未登录或该服务没有额度周期时为 nil。周期卡与历史周期共用。
     func cycleAccountKey(for app: UsageApp) -> String? {
         switch app {
@@ -259,8 +324,8 @@ private extension AppState {
             // DSH 没有额度周期，额度页不出现该服务。
             return nil
         case .antigravity:
-            // Antigravity 用量不进周期统计。
-            return nil
+            guard antigravityAccount != nil else { return nil }
+            return QuotaHistoryAccountKey.antigravityPrimary(email: antigravityAccount?.email)
         }
     }
 }
@@ -312,13 +377,7 @@ struct QuotaCycleHistorySection: View {
     private func completedSummaries(app: UsageApp) -> [CycleUsageSummary] {
         guard let accountKey = appState.cycleAccountKey(for: app) else { return [] }
         let now = Date()
-        let summaries = appState.usageService.cycleAggregator.summaries(
-            cycles: appState.quotaCycles.records,
-            kind: kind,
-            app: app,
-            otherAgentSources: SettingsStore.shared.enabledCodexSubscriptionSources,
-            now: now
-        )
+        let summaries = appState.cycleSummaries(kind: kind, app: app, now: now)
         return Array(
             summaries
                 .filter { $0.cycle.accountKey == accountKey && $0.cycle.isComplete(at: now) && $0.hasLocalUsage }
@@ -347,7 +406,7 @@ private struct QuotaCycleHistoryPanel: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 6) {
                 ServiceTile(app: app, size: 12)
-                Text(app.displayName)
+                Text(cycleServiceName(app))
                     .font(.system(size: 12, weight: .semibold))
                     .lineLimit(1)
                 Spacer(minLength: 8)
@@ -640,6 +699,17 @@ private enum CycleHistoryFormat {
 }
 
 // MARK: - 周期卡共享的纯函数
+
+/// 周期所属额度的名称。Antigravity 只接入 Gemini 共享池，名称里带上池名。
+private func cycleServiceName(_ app: UsageApp) -> String {
+    app == .antigravity ? "\(app.displayName) · Gemini" : app.displayName
+}
+
+/// 周期卡标签：`服务 · 5 小时`，Antigravity 为 `Antigravity · Gemini 5 小时`。
+private func cycleCardTitle(app: UsageApp, kind: QuotaLimitKind) -> String {
+    let separator = app == .antigravity ? " " : " · "
+    return "\(cycleServiceName(app))\(separator)\(cycleKindShort(kind))"
+}
 
 /// 周期类型短标签：5 小时 / 周，用于周期卡标签。
 private func cycleKindShort(_ kind: QuotaLimitKind) -> String {

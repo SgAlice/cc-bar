@@ -273,12 +273,18 @@ final class CycleUsageAggregator {
 
     private var buckets: [BucketKey: CycleUsageBucket] = [:]
 
-    /// 可归入 Codex 周期的其他 Agent。桶的 `app` 记来源 Agent，展示层按设置决定是否计入。
+    /// 可归入 Codex / Antigravity 周期的其他 Agent。桶的 `app` 记来源 Agent，展示层按设置决定是否计入。
     nonisolated static let otherAgentSourceApps: Set<UsageApp> = [.pi, .opencode, .dsh]
+
+    /// 识别为 Antigravity 订阅渠道的路由段（小写）。
+    nonisolated static let antigravityRouteSegments: Set<String> = [
+        "antigravity", "antigravity-acp", "agy", "agy-cli", "google-antigravity"
+    ]
 
     /// 请求归属的额度周期服务；nil 表示不进入周期统计。
     /// Pi / DSH 只认订阅渠道 `openai-codex/`（Pi 的 `openai/` 是 API Key）；OpenCode 的订阅和 API Key
     /// 都记作 `openai/`，日志无法区分，一律视为订阅。
+    /// 三个 Agent 中带 Antigravity 路由段（含 `magpie/agy-cli/...` 多段路由）且属于 Gemini 共享池的模型归入 `.antigravity`。
     nonisolated static func cycleApp(for entry: UsageEntry) -> UsageApp? {
         cycleApp(app: entry.app, model: entry.model)
     }
@@ -289,12 +295,40 @@ final class CycleUsageAggregator {
         case .codex, .claude:
             return app
         case .pi, .dsh:
-            return model.lowercased().hasPrefix("openai-codex/") ? .codex : nil
+            if model.lowercased().hasPrefix("openai-codex/") { return .codex }
+            return isAntigravitySubscriptionModel(model) ? .antigravity : nil
         case .opencode:
-            return model.lowercased().hasPrefix("openai/") ? .codex : nil
-        case .cursor, .antigravity:
+            if model.lowercased().hasPrefix("openai/") { return .codex }
+            return isAntigravitySubscriptionModel(model) ? .antigravity : nil
+        case .antigravity:
+            return countsTowardAntigravityGeminiPool(model: model) ? .antigravity : nil
+        case .cursor:
             return nil
         }
+    }
+
+    /// 其他 Agent 日志里带 Antigravity 路由段、且去除路由前缀后属于 Gemini 共享池的模型。
+    nonisolated static func isAntigravitySubscriptionModel(_ model: String) -> Bool {
+        let identity = ModelIdentity.parse(model)
+        guard !identity.route.isEmpty,
+              identity.route.contains(where: { antigravityRouteSegments.contains($0) })
+        else { return false }
+        return countsTowardAntigravityGeminiPool(model: identity.name)
+    }
+
+    /// 经 Magpie 的 agy 插件转发的用量：插件对话库（`AntigravityBridgeUsage`）已覆盖时不再计日志里的这一份。
+    nonisolated static func isBridgedAntigravityModel(_ model: String) -> Bool {
+        let route = ModelIdentity.parse(model).route
+        return route.first?.hasPrefix("magpie") == true && route.contains("agy-cli")
+    }
+
+    /// Antigravity 周期只接入 Gemini 共享池（5H / WK）：Argon / Carbon 有独立周额度池，
+    /// Claude / GPT 走另一组额度，未识别模型（`unknown`）无法判断归属，都不计入。
+    nonisolated static func countsTowardAntigravityGeminiPool(model: String) -> Bool {
+        let name = model.lowercased()
+        return name.hasPrefix("gemini-")
+            && name != "gemini-4-argon"
+            && name != "gemini-4-carbon"
     }
 
     /// Codex / Claude 自己日志里的请求是否计入订阅消耗，按模型名近似判断。
@@ -313,7 +347,9 @@ final class CycleUsageAggregator {
                 .map { String(name.dropFirst($0.count)) } ?? name
             guard !bare.contains("/") else { return false }
             return ["gpt-", "codex-", "chatgpt-", "o1", "o3", "o4"].contains { bare.hasPrefix($0) }
-        case .pi, .opencode, .dsh, .cursor, .antigravity:
+        case .antigravity:
+            return countsTowardAntigravityGeminiPool(model: model)
+        case .pi, .opencode, .dsh, .cursor:
             return true
         }
     }
@@ -436,15 +472,19 @@ final class CycleUsageAggregator {
     }
 
     /// 只计订阅消耗：Codex / Claude 自己日志里非订阅模型的桶不计入（见 `isSubscriptionUsage`）。
-    /// - Parameter otherAgentSources: 额外计入 Codex 周期的来源。空集合时只计服务自己的日志。
+    /// - Parameter otherAgentSourcesByApp: 按目标服务（`.codex` / `.antigravity`）指定额外计入周期的来源；未指定时只计服务自己的日志。
+    /// - Parameter bridgeBuckets: agy 插件对话库归入 Antigravity 周期的用量，始终计入。
+    /// - Parameter bridgeCoverageStart: 对话库最早用量时间；之后结束的周期不再计日志里经 Magpie 转发的 agy 用量。
     func summaries(
         cycles: [QuotaCycleRecord],
         kind: QuotaLimitKind,
         app: UsageApp?,
-        otherAgentSources: Set<UsageApp> = [],
+        otherAgentSourcesByApp: [UsageApp: Set<UsageApp>],
+        bridgeBuckets: [CycleUsageBucket] = [],
+        bridgeCoverageStart: Date? = nil,
         now: Date = Date()
     ) -> [CycleUsageSummary] {
-        let grouped = Dictionary(grouping: buckets.values, by: \.cycleID)
+        let grouped = Dictionary(grouping: Array(buckets.values) + bridgeBuckets, by: \.cycleID)
         return cycles
             .filter { $0.limitKind == kind }
             .filter { app == nil || $0.app == app }
@@ -452,9 +492,14 @@ final class CycleUsageAggregator {
                 var totals = UsageTotals.zero
                 var currentAllowanceTotals = UsageTotals.zero
                 var quality: CycleUsageQuality = cycle.boundaryQuality == .observed ? .exact : .estimated
+                let allowedExternal = otherAgentSourcesByApp[cycle.app] ?? []
+                let excludesBridged = cycle.app == .antigravity
+                    && (bridgeCoverageStart.map { $0 < cycle.endAt } ?? false)
                 for bucket in grouped[cycle.id] ?? []
-                    where (bucket.app == cycle.app || (cycle.app == .codex && otherAgentSources.contains(bucket.app)))
-                        && Self.isSubscriptionUsage(app: bucket.app, model: bucket.model) {
+                    where (bucket.app == cycle.app || allowedExternal.contains(bucket.app))
+                        && Self.isSubscriptionUsage(app: bucket.app, model: bucket.model)
+                        && !(excludesBridged && bucket.app != .antigravity
+                            && Self.isBridgedAntigravityModel(bucket.model)) {
                     totals.add(bucket.usageTotals)
                     if bucket.allowanceSegmentID == cycle.latestAllowanceSegment?.id {
                         currentAllowanceTotals.add(bucket.usageTotals)
@@ -464,7 +509,9 @@ final class CycleUsageAggregator {
                 if cycle.extraResetCount > 0 {
                     quality = .worst(quality, .estimated)
                 }
+                // Antigravity 周期在首次消耗后才建立，起点之前没有用量，首个采样晚于起点不算缺数据。
                 if cycle.boundaryQuality == .observed,
+                   cycle.app != .antigravity,
                    let firstSampleAt = cycle.firstSampleAt,
                    firstSampleAt.timeIntervalSince(cycle.startAt) > 10 * 60 {
                     quality = .incomplete
@@ -482,6 +529,23 @@ final class CycleUsageAggregator {
                 )
             }
             .sorted { $0.cycle.endAt > $1.cycle.endAt }
+    }
+
+    /// 兼容旧调用点：只额外计入 Codex 周期的便捷重载。
+    func summaries(
+        cycles: [QuotaCycleRecord],
+        kind: QuotaLimitKind,
+        app: UsageApp?,
+        otherAgentSources: Set<UsageApp> = [],
+        now: Date = Date()
+    ) -> [CycleUsageSummary] {
+        summaries(
+            cycles: cycles,
+            kind: kind,
+            app: app,
+            otherAgentSourcesByApp: otherAgentSources.isEmpty ? [:] : [.codex: otherAgentSources],
+            now: now
+        )
     }
 
     private func bestAllowanceSegment(

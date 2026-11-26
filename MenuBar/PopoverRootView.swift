@@ -289,11 +289,15 @@ struct PopoverRootView: View {
     }
 
     private func otherAgentSubscriptionCost(for app: QuotaApp, from: Date, to: Date) -> Decimal {
-        guard app == .codex else { return 0 }
-        let sources = SettingsStore.shared.enabledCodexSubscriptionSources
-        guard !sources.isEmpty else { return 0 }
-        return appState.usageService.aggregator.otherAgentSubscriptionCost(
-            for: .codex, sources: sources, from: from, to: to
+        guard let usageApp = app.usageApp else { return 0 }
+        let bridge = appState.usageService.antigravityBridge
+        let bridgeCost = usageApp == .antigravity ? bridge.cost(from: from, to: to) : 0
+        guard let sources = SettingsStore.shared.enabledCycleSubscriptionSourcesByApp[usageApp],
+              !sources.isEmpty
+        else { return bridgeCost }
+        return bridgeCost + appState.usageService.aggregator.otherAgentSubscriptionCost(
+            for: usageApp, sources: sources, from: from, to: to,
+            excludingBridged: usageApp == .antigravity && (bridge.coverageStart.map { $0 < to } ?? false)
         )
     }
 
@@ -320,15 +324,23 @@ struct PopoverRootView: View {
 
     private func todayCost(for app: QuotaApp) -> Decimal? {
         switch app {
-        case .codex: appState.codexTodayCost.map { (cost: Decimal) -> Decimal in
-            let (from, to) = Self.todayBounds()
-            return cost + otherAgentSubscriptionCost(for: .codex, from: from, to: to)
+        case .codex:
+            return todayCostIncludingOtherAgents(appState.codexTodayCost, for: .codex)
+        case .claude:
+            return appState.claudeTodayCost
+        case .antigravity:
+            return todayCostIncludingOtherAgents(appState.antigravityTodayCost, for: .antigravity)
+        case .cursor:
+            return cursorTodayCost
+        case .commandCode, .opencodeGo:
+            return nil
         }
-        case .claude: appState.claudeTodayCost
-        case .antigravity: nil
-        case .cursor: cursorTodayCost
-        case .commandCode: nil
-        case .opencodeGo: nil
+    }
+
+    private func todayCostIncludingOtherAgents(_ baseCost: Decimal?, for app: QuotaApp) -> Decimal? {
+        baseCost.map { cost in
+            let (from, to) = Self.todayBounds()
+            return cost + otherAgentSubscriptionCost(for: app, from: from, to: to)
         }
     }
 
@@ -491,7 +503,7 @@ private struct ServiceBlockView: View {
                         .lineLimit(2)
                 }
                 .foregroundStyle(.orange)
-                if app == .claude, let snapshot {
+                if let snapshot {
                     TimelineView(.periodic(from: .now, by: 60)) { context in
                         let age = PopoverRootView.relativeAge(from: snapshot.fetchedAt, now: context.date)
                         Text(tr("Quota last updated \(age) ago", "额度更新于 \(age) 前"))
@@ -603,10 +615,13 @@ private struct ServiceBlockView: View {
 
                 VStack(spacing: 1) {
                     HStack(spacing: 0) {
-                        ResetTimeText(resetsAt: snapshot?.primaryLimit?.window.resetsAt)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
+                        QuotaWindowStatusText(
+                            window: snapshot?.primaryLimit?.window,
+                            isApplicable: !isUnlimited
+                        )
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
 
                         Spacer(minLength: 8)
 
@@ -622,19 +637,23 @@ private struct ServiceBlockView: View {
                         }
                     }
 
-                    HStack(spacing: 0) {
-                        BilingualInline(english: "reset", chinese: "重置")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(.tertiary)
+                    if !isPrimaryUnused || showsCost {
+                        HStack(spacing: 0) {
+                            if !isPrimaryUnused {
+                                BilingualInline(english: "reset", chinese: "重置")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.tertiary)
+                            }
 
-                        // Spacer 必须在 showsCost 之外：showsCost 为 false 时这行只剩
-                        // 一个子视图，HStack 会把它居中，"重置"会跑到行中间。
-                        Spacer(minLength: 0)
+                            // Spacer 必须在 showsCost 之外：showsCost 为 false 时这行只剩
+                            // 一个子视图，HStack 会把它居中，"重置"会跑到行中间。
+                            Spacer(minLength: 0)
 
-                        if showsCost {
-                            BilingualInline(english: "cost", chinese: "费用")
-                                .font(.system(size: 9.5))
-                                .foregroundStyle(.tertiary)
+                            if showsCost {
+                                BilingualInline(english: "cost", chinese: "费用")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.tertiary)
+                            }
                         }
                     }
                 }
@@ -652,6 +671,7 @@ private struct ServiceBlockView: View {
                 .kerning(0.6)
                 .foregroundStyle(.tertiary)
                 .lineLimit(1)
+                .minimumScaleFactor(app == .antigravity ? 0.75 : 1)
                 .frame(width: 72, alignment: .leading)
 
             ProgressBar(value: remaining / 100, tint: color, height: 2.5)
@@ -670,29 +690,14 @@ private struct ServiceBlockView: View {
 
     @ViewBuilder
     private func compactLimitStatus(_ limit: QuotaLimit) -> some View {
-        if limit.kind == .modelWeekly,
-           limit.window.usedPercent == 0,
-           limit.window.resetsAt == nil
-        {
-            Text(tr("Unused", "尚未使用"))
-                .font(.system(size: 10.5))
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
-        } else if let resetsAt = limit.window.resetsAt {
-            ResetTimeText(resetsAt: resetsAt)
-                .font(.system(size: 10.5))
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
-        } else {
-            Text(tr("Unknown", "未知"))
-                .font(.system(size: 10.5))
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
-        }
+        QuotaWindowStatusText(window: limit.window)
+            .font(.system(size: 10.5))
+            .foregroundStyle(.tertiary)
+            .lineLimit(1)
     }
 
     private func compactLimitLabel(_ limit: QuotaLimit) -> String {
-        // Antigravity 的共享窗口及 Argon 独立额度带官方组名，
+        // Antigravity 的共享窗口及 Argon / Carbon 独立额度带官方组名，
         // 用 displayName 显示；其余服务仍按窗口类型回落。
         if app == .antigravity, let name = normalizedModelLabel(limit.displayName) {
             return name.uppercased()
@@ -768,6 +773,11 @@ private struct ServiceBlockView: View {
         snapshot?.isUnlimited == true
     }
 
+    private var isPrimaryUnused: Bool {
+        guard !isUnlimited, let window = snapshot?.primaryWindow else { return false }
+        return window.usedPercent == 0 && window.resetsAt == nil
+    }
+
     private var primaryValueText: String {
         guard let window = snapshot?.primaryWindow else { return "--" }
         return "\(Int(window.remainingPercent.rounded()))"
@@ -776,7 +786,7 @@ private struct ServiceBlockView: View {
     private var primaryLimitTitle: String {
         if isUnlimited { return "UNLIMITED" }
         guard let limit = snapshot?.primaryLimit else { return "CURRENT" }
-        // Antigravity 优先以 Argon 周额度为主条，标签使用实际 displayName。
+        // Antigravity 主条优先显示 Gemini 5H，标签使用实际 displayName。
         if app == .antigravity, let name = normalizedModelLabel(limit.displayName) {
             return name.uppercased()
         }

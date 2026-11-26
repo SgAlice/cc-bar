@@ -111,6 +111,8 @@
 		49C1B154000000000001AABB /* CodexJSONLScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1B154000000000001AAAA /* CodexJSONLScanner.swift */; };
 		49C1B32000000000000FAABB /* PiJSONLScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1B32000000000000FAAAA /* PiJSONLScanner.swift */; };
 		A6A1B90000000000000FAABB /* AntigravityScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6A1B90000000000000FAAAA /* AntigravityScanner.swift */; };
+		A6A1B90000000000000FCABB /* AntigravityBridgeUsage.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6A1B90000000000000FCAAA /* AntigravityBridgeUsage.swift */; };
+		A6A1B90000000000000FCADD /* MagpieUsageIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6A1B90000000000000FCACC /* MagpieUsageIndex.swift */; };
 		49C1B90000000000000FAABB /* OpencodeScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1B90000000000000FAAAA /* OpencodeScanner.swift */; };
 		49C1B155000000000001AABB /* UsageAggregator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1B155000000000001AAAA /* UsageAggregator.swift */; };
 		49C1B156000000000001AABB /* UsageService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1B156000000000001AAAA /* UsageService.swift */; };
@@ -151,6 +153,14 @@
 		49C1B193000000000001AABB /* OtherCodexAccountsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1B193000000000001AAAA /* OtherCodexAccountsSection.swift */; };
 		49C1B194000000000001AABB /* ImportedCodexAccountsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1B194000000000001AAAA /* ImportedCodexAccountsView.swift */; };
 		49C1B195000000000001AABB /* CodexResetCreditsDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1B195000000000001AAAA /* CodexResetCreditsDetailView.swift */; };
+		49C2E101000000000001AABB /* SettingsModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C2E101000000000001AAAA /* SettingsModels.swift */; };
+		49C2E102000000000001AABB /* SettingsComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C2E102000000000001AAAA /* SettingsComponents.swift */; };
+		49C2E103000000000001AABB /* SettingsServicesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C2E103000000000001AAAA /* SettingsServicesView.swift */; };
+		49C2E104000000000001AABB /* SettingsDisplayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C2E104000000000001AAAA /* SettingsDisplayView.swift */; };
+		49C2E105000000000001AABB /* SettingsAlertsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C2E105000000000001AAAA /* SettingsAlertsView.swift */; };
+		49C2E106000000000001AABB /* SettingsStatisticsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C2E106000000000001AAAA /* SettingsStatisticsView.swift */; };
+		49C2E107000000000001AABB /* SettingsNetworkView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C2E107000000000001AAAA /* SettingsNetworkView.swift */; };
+		49C2E108000000000001AABB /* SettingsGeneralView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C2E108000000000001AAAA /* SettingsGeneralView.swift */; };
 		49C1B196000000000001AABB /* ImportedUsageBackfill.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1B196000000000001AAAA /* ImportedUsageBackfill.swift */; };
 		49C1B300000000000001AABB /* QuotaParsingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C1B300000000000001AAAA /* QuotaParsingTests.swift */; };
 		49C2B108000000000001AAAA /* PricingRulesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C2B107000000000001AAAA /* PricingRulesTests.swift */; };
@@ -287,6 +297,8 @@
 		49C1BE1A000000000001AAAA /* DshPricingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DshPricingTests.swift; sourceTree = "<group>"; };
 		49C1BE1C000000000001AAAA /* DshDiagnosticsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DshDiagnosticsTests.swift; sourceTree = "<group>"; };
 		A6A1B90000000000000FAAAA /* AntigravityScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AntigravityScanner.swift; sourceTree = "<group>"; };
+		A6A1B90000000000000FCAAA /* AntigravityBridgeUsage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AntigravityBridgeUsage.swift; sourceTree = "<group>"; };
+		A6A1B90000000000000FCACC /* MagpieUsageIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MagpieUsageIndex.swift; sourceTree = "<group>"; };
 		49C1B90000000000000FAAAA /* OpencodeScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpencodeScanner.swift; sourceTree = "<group>"; };
 		49C1B155000000000001AAAA /* UsageAggregator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageAggregator.swift; sourceTree = "<group>"; };
 		49C1B16A000000000001AAAA /* ModelProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelProvider.swift; sourceTree = "<group>"; };
@@ -327,6 +339,14 @@
 		49C1B193000000000001AAAA /* OtherCodexAccountsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OtherCodexAccountsSection.swift; sourceTree = "<group>"; };
 		49C1B194000000000001AAAA /* ImportedCodexAccountsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportedCodexAccountsView.swift; sourceTree = "<group>"; };
 		49C1B195000000000001AAAA /* CodexResetCreditsDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodexResetCreditsDetailView.swift; sourceTree = "<group>"; };
+		49C2E101000000000001AAAA /* SettingsModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsModels.swift; sourceTree = "<group>"; };
+		49C2E102000000000001AAAA /* SettingsComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsComponents.swift; sourceTree = "<group>"; };
+		49C2E103000000000001AAAA /* SettingsServicesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsServicesView.swift; sourceTree = "<group>"; };
+		49C2E104000000000001AAAA /* SettingsDisplayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsDisplayView.swift; sourceTree = "<group>"; };
+		49C2E105000000000001AAAA /* SettingsAlertsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsAlertsView.swift; sourceTree = "<group>"; };
+		49C2E106000000000001AAAA /* SettingsStatisticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsStatisticsView.swift; sourceTree = "<group>"; };
+		49C2E107000000000001AAAA /* SettingsNetworkView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsNetworkView.swift; sourceTree = "<group>"; };
+		49C2E108000000000001AAAA /* SettingsGeneralView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsGeneralView.swift; sourceTree = "<group>"; };
 		49C1B196000000000001AAAA /* ImportedUsageBackfill.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportedUsageBackfill.swift; sourceTree = "<group>"; };
 		49C1B300000000000001AAAA /* QuotaParsingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuotaParsingTests.swift; sourceTree = "<group>"; };
 		49C2B107000000000001AAAA /* PricingRulesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PricingRulesTests.swift; sourceTree = "<group>"; };
@@ -444,6 +464,14 @@
 			isa = PBXGroup;
 			children = (
 				4931AC542FC02A4200EE598C /* SettingsRootView.swift */,
+				49C2E101000000000001AAAA /* SettingsModels.swift */,
+				49C2E102000000000001AAAA /* SettingsComponents.swift */,
+				49C2E103000000000001AAAA /* SettingsServicesView.swift */,
+				49C2E104000000000001AAAA /* SettingsDisplayView.swift */,
+				49C2E105000000000001AAAA /* SettingsAlertsView.swift */,
+				49C2E106000000000001AAAA /* SettingsStatisticsView.swift */,
+				49C2E107000000000001AAAA /* SettingsNetworkView.swift */,
+				49C2E108000000000001AAAA /* SettingsGeneralView.swift */,
 				49C1CC04000000000001AAAA /* CommandCodeCredentialSheet.swift */,
 				49C1CC08000000000001AAAA /* OpenCodeGoCredentialSheet.swift */,
 				49C1B194000000000001AAAA /* ImportedCodexAccountsView.swift */,
@@ -564,6 +592,8 @@
 				49C1B154000000000001AAAA /* CodexJSONLScanner.swift */,
 				49C1B32000000000000FAAAA /* PiJSONLScanner.swift */,
 				A6A1B90000000000000FAAAA /* AntigravityScanner.swift */,
+				A6A1B90000000000000FCAAA /* AntigravityBridgeUsage.swift */,
+				A6A1B90000000000000FCACC /* MagpieUsageIndex.swift */,
 				49C1B90000000000000FAAAA /* OpencodeScanner.swift */,
 				49C1BE06000000000001AAAA /* DshZstdFrames.swift */,
 				49C1BE07000000000001AAAA /* DshZstdDecoder.swift */,
@@ -879,6 +909,8 @@
 				49C1B154000000000001AABB /* CodexJSONLScanner.swift in Sources */,
 				49C1B32000000000000FAABB /* PiJSONLScanner.swift in Sources */,
 				A6A1B90000000000000FAABB /* AntigravityScanner.swift in Sources */,
+				A6A1B90000000000000FCABB /* AntigravityBridgeUsage.swift in Sources */,
+				A6A1B90000000000000FCADD /* MagpieUsageIndex.swift in Sources */,
 				49C1B90000000000000FAABB /* OpencodeScanner.swift in Sources */,
 				49C1BE09000000000001AAAA /* DshZstdFrames.swift in Sources */,
 				49C1BE0A000000000001AAAA /* DshZstdDecoder.swift in Sources */,
@@ -929,6 +961,14 @@
 				49C1B193000000000001AABB /* OtherCodexAccountsSection.swift in Sources */,
 				49C1B194000000000001AABB /* ImportedCodexAccountsView.swift in Sources */,
 				49C1B195000000000001AABB /* CodexResetCreditsDetailView.swift in Sources */,
+				49C2E101000000000001AABB /* SettingsModels.swift in Sources */,
+				49C2E102000000000001AABB /* SettingsComponents.swift in Sources */,
+				49C2E103000000000001AABB /* SettingsServicesView.swift in Sources */,
+				49C2E104000000000001AABB /* SettingsDisplayView.swift in Sources */,
+				49C2E105000000000001AABB /* SettingsAlertsView.swift in Sources */,
+				49C2E106000000000001AABB /* SettingsStatisticsView.swift in Sources */,
+				49C2E107000000000001AABB /* SettingsNetworkView.swift in Sources */,
+				49C2E108000000000001AABB /* SettingsGeneralView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1131,7 +1171,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.1.47;
+				MARKETING_VERSION = 1.1.60;
 				PRODUCT_BUNDLE_IDENTIFIER = com.nanvon.ccbar;
 				PRODUCT_NAME = CCBar;
 				REGISTER_APP_GROUPS = YES;
@@ -1165,7 +1205,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.1.47;
+				MARKETING_VERSION = 1.1.60;
 				PRODUCT_BUNDLE_IDENTIFIER = com.nanvon.ccbar;
 				PRODUCT_NAME = CCBar;
 				REGISTER_APP_GROUPS = YES;
