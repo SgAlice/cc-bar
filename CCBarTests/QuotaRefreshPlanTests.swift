@@ -269,14 +269,16 @@ final class QuotaRefreshGateTests: XCTestCase {
     }
 
     func testAntigravityUsesLongerMinSuccessInterval() {
-        XCTAssertEqual(QuotaRefreshPolicy.minSuccessInterval(for: .antigravity), 120)
+        XCTAssertEqual(QuotaRefreshPolicy.minSuccessInterval(for: .antigravity), 300)
         for app in QuotaApp.allCases where app != .antigravity {
             XCTAssertEqual(QuotaRefreshPolicy.minSuccessInterval(for: app), 60, "\(app)")
         }
         var state = QuotaRefreshState()
-        state.lastSuccessAt = now.addingTimeInterval(-90)
+        state.lastSuccessAt = now.addingTimeInterval(-180)
         XCTAssertEqual(decide(state, interval: QuotaRefreshPolicy.minSuccessInterval(for: .antigravity)), .skip)
         XCTAssertEqual(decide(state, interval: QuotaRefreshPolicy.minSuccessInterval(for: .codex)), .start)
+        state.lastSuccessAt = now.addingTimeInterval(-300)
+        XCTAssertEqual(decide(state, interval: QuotaRefreshPolicy.minSuccessInterval(for: .antigravity)), .start)
     }
 
     func testClaudeKeepsBackoffAfterCLIFallbackSuccess() {
