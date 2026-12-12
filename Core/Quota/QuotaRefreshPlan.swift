@@ -8,21 +8,27 @@ struct QuotaRefreshPlan: Equatable, Sendable {
     var refreshClaude: Bool
     var refreshAntigravity: Bool
     var refreshCursor: Bool
+    var refreshCursorUsage: Bool
     var refreshCommandCode: Bool
     var refreshOpenCodeGo: Bool
     /// 有可见导入 Codex 账号时需要调度导入刷新（是否真正刷新仍按各账号
     /// 自身 `visibleInPopover` 过滤；此处只表达"存在可见项"）。
     var refreshImported: Bool
-    /// 主 Codex 启用时，导入账号与主账号同身份可镜像（同一身份只请求一次额度）；
-    /// 主 Codex 关闭时即使内存还留有旧身份，可见导入账号也必须用自己的
+    /// 主 Codex 活跃时，导入账号与主账号同身份可镜像（同一身份只请求一次额度）；
+    /// 主 Codex 停刷时即使内存还留有旧身份，可见导入账号也必须用自己的
     /// Keychain 凭据独立刷新，不能复制可能过期的主账号快照。
     var canMirrorPrimary: Bool
+
+    var needsCursorAuth: Bool {
+        refreshCursor || refreshCursorUsage
+    }
 
     static func make(
         showCodex: Bool,
         showClaude: Bool,
         showAntigravity: Bool = false,
         showCursor: Bool,
+        showCursorUsage: Bool = false,
         showCommandCode: Bool = false,
         showOpenCodeGo: Bool = false,
         hasVisibleImported: Bool
@@ -32,6 +38,7 @@ struct QuotaRefreshPlan: Equatable, Sendable {
             refreshClaude: showClaude,
             refreshAntigravity: showAntigravity,
             refreshCursor: showCursor,
+            refreshCursorUsage: showCursorUsage,
             refreshCommandCode: showCommandCode,
             refreshOpenCodeGo: showOpenCodeGo,
             refreshImported: hasVisibleImported,
@@ -105,6 +112,62 @@ nonisolated enum QuotaRefreshPolicy {
         switch app {
         case .claude: return source == .api
         case .codex, .antigravity, .cursor, .commandCode, .opencodeGo: return true
+        }
+    }
+}
+
+/// 额度重置次数（Reset Credits）的低频同步策略。
+/// 常规周期刷新按 30 分钟（成功）/ 15 分钟（失败）节流；当观测到已用额度大幅回落时提前同步，及时扣减次数。
+nonisolated enum ResetCreditsRefreshPolicy {
+    static let successInterval: TimeInterval = 30 * 60
+    static let failureRetryInterval: TimeInterval = 15 * 60
+    static let manualMinInterval: TimeInterval = 15
+    static let quotaDropTriggerThreshold: Double = 20
+
+    struct Attempt: Sendable, Equatable {
+        var at: Date
+        var succeeded: Bool
+    }
+
+    static func didQuotaDropSignificantly(previous: QuotaSnapshot?, current: QuotaSnapshot) -> Bool {
+        guard let previous else { return false }
+        if let prevPrimary = previous.primaryWindow,
+           let currPrimary = current.primaryWindow,
+           prevPrimary.usedPercent - currPrimary.usedPercent >= quotaDropTriggerThreshold
+        {
+            return true
+        }
+        if let prevSecondary = previous.secondaryWindow,
+           let currSecondary = current.secondaryWindow,
+           prevSecondary.usedPercent - currSecondary.usedPercent >= quotaDropTriggerThreshold
+        {
+            return true
+        }
+        return false
+    }
+
+    static func shouldRefresh(
+        attempt: Attempt?,
+        currentCredits: ResetCreditsSnapshot?,
+        previousQuota: QuotaSnapshot?,
+        currentQuota: QuotaSnapshot,
+        reason: QuotaRefreshReason,
+        now: Date
+    ) -> Bool {
+        guard let attempt else { return true }
+        let elapsed = now.timeIntervalSince(attempt.at)
+        switch reason {
+        case .userInitiated:
+            return elapsed >= manualMinInterval
+        case .periodic:
+            if !attempt.succeeded {
+                return elapsed >= failureRetryInterval
+            }
+            if elapsed >= successInterval {
+                return true
+            }
+            return (currentCredits?.effectiveAvailableCount(at: now) ?? 0) > 0
+                && didQuotaDropSignificantly(previous: previousQuota, current: currentQuota)
         }
     }
 }

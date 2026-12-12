@@ -102,22 +102,23 @@ final class QuotaParsingTests: XCTestCase {
         )
         let snap = fetched.snapshot
 
-        // 主条 = Gemini 5h（未用，100%），标签 Gemini 5H
+        // 主条 = Gemini 5h（未用，100%），标签 Gemini 5H；用量为 0 时清空服务端占位重置时间
         XCTAssertEqual(snap.primaryLimit?.kind, .fiveHour)
         XCTAssertEqual(snap.primaryLimit?.displayName, "Gemini 5H")
         XCTAssertEqual(snap.primaryWindow?.usedPercent ?? 0, 0, accuracy: 0.01)
-        XCTAssertNotNil(snap.primaryWindow?.resetsAt)
+        XCTAssertNil(snap.primaryWindow?.resetsAt)
         // 副条 = Gemini 周（15.6% 已用），标签 Gemini WK
         XCTAssertEqual(snap.secondaryLimit?.kind, .weekly)
         XCTAssertEqual(snap.secondaryLimit?.displayName, "Gemini WK")
         XCTAssertEqual(snap.secondaryWindow?.usedPercent ?? 0, 15.6, accuracy: 0.1)
         XCTAssertEqual(snap.secondaryWindow?.windowSeconds, 7 * 24 * 3600)
         XCTAssertNotNil(snap.secondaryWindow?.resetsAt)
-        // 辅助两行 = Claude 5H + Claude WK（33.8% 已用）
+        // 辅助两行 = Claude 5H（未用，100%）+ Claude WK（33.8% 已用）
         XCTAssertEqual(snap.auxiliaryLimits.count, 2)
         XCTAssertEqual(snap.auxiliaryLimits[0].displayName, "Claude 5H")
         XCTAssertEqual(snap.auxiliaryLimits[0].kind, .fiveHour)
         XCTAssertEqual(snap.auxiliaryLimits[0].window.usedPercent ?? 0, 0, accuracy: 0.01)
+        XCTAssertNil(snap.auxiliaryLimits[0].window.resetsAt)
         XCTAssertEqual(snap.auxiliaryLimits[1].displayName, "Claude WK")
         XCTAssertEqual(snap.auxiliaryLimits[1].kind, .weekly)
         XCTAssertEqual(snap.auxiliaryLimits[1].window.usedPercent ?? 0, 33.8, accuracy: 0.1)
@@ -507,6 +508,80 @@ final class QuotaParsingTests: XCTestCase {
         let fetched = AntigravityQuotaClient.parse(root: ["groups": groups], fetchedAt: Date(timeIntervalSince1970: 1_750_000_000))
         XCTAssertEqual(fetched.snapshot.primaryWindow?.usedPercent, 0)
         XCTAssertNil(fetched.snapshot.primaryWindow?.resetsAt)
+    }
+
+    /// 窗口未开始时服务端仍可能返回占位 resetTime（包括「请求时刻 + 窗口时长」和旧周期结束后过渡期内的
+    /// 「旧重置时刻 + 窗口时长」）：只要用量为 0，解析时统一清空，刷新合并时也不沿用旧快照里的占位值；
+    /// 已有用量的窗口保留服务端重置时间。
+    func testAntigravityClearsPlaceholderResetForUnstartedWindow() throws {
+        let fetchedAt = Date(timeIntervalSince1970: 1_750_000_000)
+        let iso = ISO8601DateFormatter()
+        func groups(fiveHourRemaining: Double = 1.0, fiveHourReset: Date, weeklyRemaining: Double) -> [[String: Any]] {
+            [[
+                "displayName": "Gemini Models",
+                "buckets": [
+                    [
+                        "bucketId": "gemini-5h",
+                        "window": "5h",
+                        "remainingFraction": fiveHourRemaining,
+                        "resetTime": iso.string(from: fiveHourReset),
+                    ],
+                    [
+                        "bucketId": "gemini-weekly",
+                        "window": "weekly",
+                        "remainingFraction": weeklyRemaining,
+                        "resetTime": iso.string(from: fetchedAt.addingTimeInterval(7 * 24 * 3600 - 6)),
+                    ],
+                ],
+            ]]
+        }
+
+        let fresh = AntigravityQuotaClient.parse(
+            root: ["groups": groups(fiveHourReset: fetchedAt.addingTimeInterval(5 * 3600 - 6), weeklyRemaining: 0.8)],
+            fetchedAt: fetchedAt
+        ).snapshot
+        XCTAssertNil(fresh.primaryWindow?.resetsAt)
+        XCTAssertNotNil(fresh.secondaryWindow?.resetsAt)
+
+        let unusedWeekly = AntigravityQuotaClient.parse(
+            root: ["groups": groups(fiveHourReset: fetchedAt.addingTimeInterval(5 * 3600 - 6), weeklyRemaining: 1.0)],
+            fetchedAt: fetchedAt
+        ).snapshot
+        XCTAssertNil(unusedWeekly.secondaryWindow?.resetsAt)
+
+        // 旧周期刚结束的过渡期内，服务端在 100% 剩余时仍返回「旧重置时刻 + 5h」（差值大于 120s）：同样应清空。
+        let rolloverReset = fetchedAt.addingTimeInterval(5 * 3600 - 216)
+        let unusedRollover = AntigravityQuotaClient.parse(
+            root: ["groups": groups(fiveHourRemaining: 1.0, fiveHourReset: rolloverReset, weeklyRemaining: 0.8)],
+            fetchedAt: fetchedAt
+        ).snapshot
+        XCTAssertNil(unusedRollover.primaryWindow?.resetsAt)
+
+        // 已有实际消耗时，保留服务端返回的重置时间。
+        let usedRollover = AntigravityQuotaClient.parse(
+            root: ["groups": groups(fiveHourRemaining: 0.98, fiveHourReset: rolloverReset, weeklyRemaining: 0.8)],
+            fetchedAt: fetchedAt
+        ).snapshot
+        XCTAssertEqual(
+            try XCTUnwrap(usedRollover.primaryWindow?.resetsAt).timeIntervalSince1970,
+            rolloverReset.timeIntervalSince1970,
+            accuracy: 1
+        )
+
+        // 旧版缓存中即使曾把未用窗口带上了未来的重置时间，新快照合并时也不得带回。
+        let legacyCached = QuotaSnapshot(
+            app: .antigravity,
+            primaryLimit: QuotaLimit(
+                id: "gemini-5h",
+                kind: .fiveHour,
+                displayName: "Gemini 5H",
+                window: QuotaWindow(usedPercent: 0, resetsAt: rolloverReset, windowSeconds: 5 * 3600),
+                isActive: nil
+            ),
+            secondaryLimit: fresh.secondaryLimit,
+            fetchedAt: fetchedAt.addingTimeInterval(-300)
+        )
+        XCTAssertNil(fresh.preservingFutureResetDates(from: legacyCached, now: fetchedAt).primaryWindow?.resetsAt)
     }
 
     /// Free 账号真实响应：第三方（Claude/GPT）模型与 Gemini 模型各有 5h 轮换 reset，
@@ -3883,14 +3958,14 @@ final class QuotaParsingTests: XCTestCase {
         XCTAssertEqual(clamped.cacheCreation1hTokens, 100)
     }
 
-    func testCodexServiceTierTransitionsAndUnknownValue() {
+    func testCodexServiceTierTransitionsAndDefaultFallback() {
         let transitions = ["default", "priority", "default"].map {
             CodexJSONLScanner.speed(fromServiceTier: $0)
         }
 
         XCTAssertEqual(transitions, [.standard, .fast, .standard])
-        XCTAssertEqual(CodexJSONLScanner.speed(fromServiceTier: "future-tier"), .unknown)
-        XCTAssertEqual(CodexJSONLScanner.speed(fromServiceTier: nil), .unknown)
+        XCTAssertEqual(CodexJSONLScanner.speed(fromServiceTier: "future-tier"), .standard)
+        XCTAssertEqual(CodexJSONLScanner.speed(fromServiceTier: nil), .standard)
     }
 
     func testCodexThreadSettingsFixtureReadsNestedPriorityTier() throws {
@@ -3909,6 +3984,41 @@ final class QuotaParsingTests: XCTestCase {
 
         XCTAssertEqual(settings.model, "gpt-5.6-sol")
         XCTAssertEqual(settings.speed, .fast)
+
+        let omittedTier: [String: Any] = [
+            "type": "event_msg",
+            "payload": [
+                "type": "thread_settings_applied",
+                "thread_settings": [
+                    "model": "trae-cn/kimi-k3.1-pro-max",
+                ],
+            ],
+        ]
+        XCTAssertEqual(CodexJSONLScanner.threadSettings(from: omittedTier)?.speed, .standard)
+
+        let nullTier: [String: Any] = [
+            "type": "event_msg",
+            "payload": [
+                "type": "thread_settings_applied",
+                "thread_settings": [
+                    "model": "workbuddy/deepseek-v4.1-flash",
+                    "service_tier": NSNull(),
+                ],
+            ],
+        ]
+        XCTAssertEqual(CodexJSONLScanner.threadSettings(from: nullTier)?.speed, .standard)
+
+        let unknownTier: [String: Any] = [
+            "type": "event_msg",
+            "payload": [
+                "type": "thread_settings_applied",
+                "thread_settings": [
+                    "model": "gpt-6.2-sol",
+                    "service_tier": "future-tier",
+                ],
+            ],
+        ]
+        XCTAssertEqual(CodexJSONLScanner.threadSettings(from: unknownTier)?.speed, .standard)
     }
 
     func testCodexIncrementalStateKeepsFastTierAndCumulativeSignature() throws {
@@ -4982,6 +5092,267 @@ final class QuotaParsingTests: XCTestCase {
         let loaded = UsageRollupCache.load(in: directory)
         XCTAssertEqual(loaded.generationID, "gen-rollup-drift")
         XCTAssertEqual(loaded.buckets.count, 1)
+    }
+
+    // MARK: - Reset Credits
+
+    func testCodexResetCreditsClientParsesCountAndDates() {
+        let root: [String: Any] = [
+            "available_count": 2,
+            "credits": [
+                [
+                    "status": "active",
+                    "title": "Full reset",
+                    "granted_at": "2026-12-01T08:00:00.250Z",
+                    "expires_at": "2026-12-10T12:30:00Z",
+                ],
+                [
+                    "status": "active",
+                    "title": "Bonus reset",
+                    "granted_at": 1_796_000_000,
+                    "expires_at": 1_797_000_000.0,
+                ],
+            ],
+        ]
+
+        let parsed = CodexResetCreditsClient.parse(root: root)
+        XCTAssertEqual(parsed.availableCount, 2)
+        XCTAssertEqual(parsed.credits.count, 2)
+        XCTAssertEqual(parsed.credits[0].title, "Full reset")
+        XCTAssertNotNil(parsed.credits[0].grantedAt)
+        XCTAssertNotNil(parsed.credits[0].expiresAt)
+        XCTAssertEqual(parsed.credits[1].grantedAt, Date(timeIntervalSince1970: 1_796_000_000))
+        XCTAssertEqual(parsed.credits[1].expiresAt, Date(timeIntervalSince1970: 1_797_000_000))
+    }
+
+    func testResetCreditsSnapshotEffectiveCountAndExpiration() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let expired = ResetCreditItem(
+            status: "active",
+            title: "Full reset",
+            grantedAt: now.addingTimeInterval(-3600),
+            expiresAt: now.addingTimeInterval(-60)
+        )
+        let soon = ResetCreditItem(
+            status: "active",
+            title: "Full reset",
+            grantedAt: now.addingTimeInterval(-1800),
+            expiresAt: now.addingTimeInterval(3600)
+        )
+        let later = ResetCreditItem(
+            status: "AVAILABLE",
+            title: "Weekly reset",
+            grantedAt: now.addingTimeInterval(-900),
+            expiresAt: now.addingTimeInterval(7200)
+        )
+        let used = ResetCreditItem(
+            status: "used",
+            title: "Old reset",
+            grantedAt: now.addingTimeInterval(-7200),
+            expiresAt: now.addingTimeInterval(1800)
+        )
+
+        let partial = ResetCreditsSnapshot(
+            availableCount: 3,
+            credits: [expired, later, soon, used],
+            fetchedAt: now
+        )
+        XCTAssertEqual(partial.effectiveAvailableCount(at: now), 2)
+        XCTAssertEqual(partial.earliestExpiration(after: now), soon.expiresAt)
+        XCTAssertEqual(partial.activeCredits(at: now).map(\.expiresAt), [soon.expiresAt, later.expiresAt])
+
+        let allExpired = ResetCreditsSnapshot(
+            availableCount: 1,
+            credits: [expired],
+            fetchedAt: now
+        )
+        XCTAssertEqual(allExpired.effectiveAvailableCount(at: now), 0)
+        XCTAssertNil(allExpired.earliestExpiration(after: now))
+
+        let countOnly = ResetCreditsSnapshot(
+            availableCount: 2,
+            credits: [],
+            fetchedAt: now
+        )
+        XCTAssertEqual(countOnly.effectiveAvailableCount(at: now), 2)
+
+        let noExpiry = ResetCreditsSnapshot(
+            availableCount: 1,
+            credits: [ResetCreditItem(status: "active", title: "Full reset", grantedAt: nil, expiresAt: nil)],
+            fetchedAt: now
+        )
+        XCTAssertEqual(noExpiry.effectiveAvailableCount(at: now), 1)
+    }
+
+    func testResetCreditsRefreshPolicy() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let prevQuota = CodexQuotaClient.parse(root: codexRoot(primarySeconds: 18_000, secondarySeconds: 604_800)).snapshot
+        let sameQuota = prevQuota
+        let droppedQuota = QuotaSnapshot(
+            app: .codex,
+            primaryLimit: .standard(
+                kind: .fiveHour,
+                window: QuotaWindow(usedPercent: 0, resetsAt: nil, windowSeconds: 18_000)
+            ),
+            secondaryLimit: prevQuota.secondaryLimit,
+            planType: nil,
+            fetchedAt: now
+        )
+        let activeCredits = ResetCreditsSnapshot(
+            availableCount: 1,
+            credits: [ResetCreditItem(status: "active", title: "Full reset", grantedAt: nil, expiresAt: now.addingTimeInterval(3600))],
+            fetchedAt: now.addingTimeInterval(-600)
+        )
+
+        XCTAssertTrue(ResetCreditsRefreshPolicy.shouldRefresh(
+            attempt: nil,
+            currentCredits: nil,
+            previousQuota: nil,
+            currentQuota: sameQuota,
+            reason: .periodic,
+            now: now
+        ))
+
+        let recentSuccess = ResetCreditsRefreshPolicy.Attempt(at: now.addingTimeInterval(-10 * 60), succeeded: true)
+        XCTAssertFalse(ResetCreditsRefreshPolicy.shouldRefresh(
+            attempt: recentSuccess,
+            currentCredits: activeCredits,
+            previousQuota: prevQuota,
+            currentQuota: sameQuota,
+            reason: .periodic,
+            now: now
+        ))
+        XCTAssertTrue(ResetCreditsRefreshPolicy.shouldRefresh(
+            attempt: ResetCreditsRefreshPolicy.Attempt(at: now.addingTimeInterval(-30 * 60), succeeded: true),
+            currentCredits: activeCredits,
+            previousQuota: prevQuota,
+            currentQuota: sameQuota,
+            reason: .periodic,
+            now: now
+        ))
+
+        let recentFailure = ResetCreditsRefreshPolicy.Attempt(at: now.addingTimeInterval(-10 * 60), succeeded: false)
+        XCTAssertFalse(ResetCreditsRefreshPolicy.shouldRefresh(
+            attempt: recentFailure,
+            currentCredits: activeCredits,
+            previousQuota: prevQuota,
+            currentQuota: sameQuota,
+            reason: .periodic,
+            now: now
+        ))
+        XCTAssertTrue(ResetCreditsRefreshPolicy.shouldRefresh(
+            attempt: ResetCreditsRefreshPolicy.Attempt(at: now.addingTimeInterval(-15 * 60), succeeded: false),
+            currentCredits: activeCredits,
+            previousQuota: prevQuota,
+            currentQuota: sameQuota,
+            reason: .periodic,
+            now: now
+        ))
+
+        XCTAssertFalse(ResetCreditsRefreshPolicy.shouldRefresh(
+            attempt: ResetCreditsRefreshPolicy.Attempt(at: now.addingTimeInterval(-5), succeeded: true),
+            currentCredits: activeCredits,
+            previousQuota: prevQuota,
+            currentQuota: sameQuota,
+            reason: .userInitiated,
+            now: now
+        ))
+        XCTAssertTrue(ResetCreditsRefreshPolicy.shouldRefresh(
+            attempt: ResetCreditsRefreshPolicy.Attempt(at: now.addingTimeInterval(-20), succeeded: true),
+            currentCredits: activeCredits,
+            previousQuota: prevQuota,
+            currentQuota: sameQuota,
+            reason: .userInitiated,
+            now: now
+        ))
+
+        XCTAssertTrue(ResetCreditsRefreshPolicy.shouldRefresh(
+            attempt: recentSuccess,
+            currentCredits: activeCredits,
+            previousQuota: prevQuota,
+            currentQuota: droppedQuota,
+            reason: .periodic,
+            now: now
+        ))
+        XCTAssertFalse(ResetCreditsRefreshPolicy.shouldRefresh(
+            attempt: recentSuccess,
+            currentCredits: ResetCreditsSnapshot(availableCount: 0, credits: [], fetchedAt: now),
+            previousQuota: prevQuota,
+            currentQuota: droppedQuota,
+            reason: .periodic,
+            now: now
+        ))
+    }
+
+    func testQuotaCacheRoundTripsResetCreditsAndDecodesLegacyPayload() throws {
+        let fetchedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        let snapshot = QuotaSnapshot(
+            app: .codex,
+            primaryLimit: nil,
+            secondaryLimit: nil,
+            planType: "Plus",
+            fetchedAt: fetchedAt
+        )
+        let credits = ResetCreditsSnapshot(
+            availableCount: 2,
+            credits: [
+                ResetCreditItem(
+                    status: "active",
+                    title: "Full reset",
+                    grantedAt: fetchedAt.addingTimeInterval(-1000),
+                    expiresAt: fetchedAt.addingTimeInterval(86_400)
+                )
+            ],
+            fetchedAt: fetchedAt
+        )
+        let payload = QuotaCachePayload(
+            providers: [
+                .codex: QuotaCacheRecord(
+                    snapshot: snapshot,
+                    source: .api,
+                    updatedAt: fetchedAt,
+                    accountID: "codex-1",
+                    resetCredits: credits
+                )
+            ],
+            importedCodex: [
+                "acc-1": QuotaCacheRecord(
+                    snapshot: snapshot,
+                    source: .api,
+                    updatedAt: fetchedAt,
+                    resetCredits: credits
+                )
+            ]
+        )
+
+        let data = try JSONEncoder().encode(payload)
+        let decoded = try JSONDecoder().decode(QuotaCachePayload.self, from: data)
+        XCTAssertEqual(decoded.codex?.resetCredits, credits)
+        XCTAssertEqual(decoded.importedCodex?["acc-1"]?.resetCredits, credits)
+
+        let legacyData = Data("""
+        {
+          "version": 4,
+          "providers": {
+            "codex": {
+              "snapshot": {
+                "app": "codex",
+                "primaryLimit": null,
+                "secondaryLimit": null,
+                "auxiliaryLimits": [],
+                "modelLimits": [],
+                "planType": "Plus",
+                "fetchedAt": 0
+              },
+              "source": "api",
+              "updatedAt": 0,
+              "accountID": "codex-1"
+            }
+          }
+        }
+        """.utf8)
+        let legacyDecoded = try JSONDecoder().decode(QuotaCachePayload.self, from: legacyData)
+        XCTAssertNil(legacyDecoded.codex?.resetCredits)
     }
 
     private func codexRoot(

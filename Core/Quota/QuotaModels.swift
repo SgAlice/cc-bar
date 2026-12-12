@@ -30,6 +30,7 @@ nonisolated struct QuotaProviderDescriptor: Sendable, Hashable, Identifiable {
     /// Cursor 是账号远端计量；三者复用同一组既有费用展示位。
     let showsCost: Bool
     let supportsMenuBar: Bool
+    let supportsPopover: Bool
     let supportsFloatingHUD: Bool
 
     var id: QuotaApp { app }
@@ -43,6 +44,7 @@ nonisolated struct QuotaProviderDescriptor: Sendable, Hashable, Identifiable {
             fallback: "C",
             showsCost: true,
             supportsMenuBar: true,
+            supportsPopover: true,
             supportsFloatingHUD: true
         ),
         QuotaProviderDescriptor(
@@ -53,6 +55,7 @@ nonisolated struct QuotaProviderDescriptor: Sendable, Hashable, Identifiable {
             fallback: "K",
             showsCost: true,
             supportsMenuBar: true,
+            supportsPopover: true,
             supportsFloatingHUD: true
         ),
         QuotaProviderDescriptor(
@@ -63,6 +66,7 @@ nonisolated struct QuotaProviderDescriptor: Sendable, Hashable, Identifiable {
             fallback: "A",
             showsCost: true,
             supportsMenuBar: true,
+            supportsPopover: true,
             supportsFloatingHUD: true
         ),
         QuotaProviderDescriptor(
@@ -73,6 +77,7 @@ nonisolated struct QuotaProviderDescriptor: Sendable, Hashable, Identifiable {
             fallback: "C",
             showsCost: true,
             supportsMenuBar: true,
+            supportsPopover: true,
             supportsFloatingHUD: true
         ),
         QuotaProviderDescriptor(
@@ -83,6 +88,7 @@ nonisolated struct QuotaProviderDescriptor: Sendable, Hashable, Identifiable {
             fallback: "⌘",
             showsCost: false,
             supportsMenuBar: true,
+            supportsPopover: true,
             supportsFloatingHUD: true
         ),
         QuotaProviderDescriptor(
@@ -93,19 +99,22 @@ nonisolated struct QuotaProviderDescriptor: Sendable, Hashable, Identifiable {
             fallback: "G",
             showsCost: false,
             supportsMenuBar: true,
+            supportsPopover: true,
             supportsFloatingHUD: true
         ),
     ]
 
     /// 能力目录别名（默认顺序，不读用户排序）。UI 展示序请用
-    /// `SettingsStore.orderedProviders` / `orderedMenuBarProviders` / `orderedFloatingProviders`。
+    /// `SettingsStore.orderedProviders` / `orderedMenuBarProviders` / `orderedPopoverProviders` / `orderedFloatingProviders`。
     /// 保留这些名字是为了让调用点自我说明它在查哪个界面的能力集合；真正做过滤的只有
-    /// `menuBarProviders` / `floatingProviders`（按 `supportsMenuBar` / `supportsFloatingHUD`）。
+    /// `menuBarProviders` / `popoverProviders` / `floatingProviders`（按 `supportsMenuBar` / `supportsPopover` / `supportsFloatingHUD`）。
     static var primaryProviders: [QuotaProviderDescriptor] { allProviders }
 
     static var accountProviders: [QuotaProviderDescriptor] { allProviders }
 
-    static var popoverProviders: [QuotaProviderDescriptor] { allProviders }
+    static var popoverProviders: [QuotaProviderDescriptor] {
+        allProviders.filter(\.supportsPopover)
+    }
 
     static var menuBarProviders: [QuotaProviderDescriptor] {
         allProviders.filter(\.supportsMenuBar)
@@ -162,11 +171,62 @@ nonisolated struct QuotaRefreshState: Sendable, Equatable {
     var failureCooldownUntil: Date?
 }
 
+nonisolated struct ResetCreditItem: Sendable, Equatable, Codable, Identifiable {
+    var status: String
+    var title: String
+    var grantedAt: Date?
+    var expiresAt: Date?
+
+    var id: String {
+        "\(title)-\(status)-\(grantedAt?.timeIntervalSince1970 ?? 0)-\(expiresAt?.timeIntervalSince1970 ?? 0)"
+    }
+}
+
+nonisolated struct ResetCreditsSnapshot: Sendable, Equatable, Codable {
+    var availableCount: Int
+    var credits: [ResetCreditItem]
+    var fetchedAt: Date
+
+    private static func isActiveStatus(_ status: String) -> Bool {
+        let normalized = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized.isEmpty || normalized == "active" || normalized == "available"
+    }
+
+    func activeCredits(at now: Date = Date()) -> [ResetCreditItem] {
+        credits
+            .filter { Self.isActiveStatus($0.status) && ($0.expiresAt == nil || $0.expiresAt! > now) }
+            .sorted { lhs, rhs in
+                switch (lhs.expiresAt, rhs.expiresAt) {
+                case let (l?, r?): return l < r
+                case (_?, nil): return true
+                case (nil, _?): return false
+                case (nil, nil): return false
+                }
+            }
+    }
+
+    func effectiveAvailableCount(at now: Date = Date()) -> Int {
+        guard availableCount > 0 else { return 0 }
+        let statusActive = credits.filter { Self.isActiveStatus($0.status) }
+        guard !statusActive.isEmpty else { return availableCount }
+        if statusActive.allSatisfy({ $0.expiresAt != nil }) {
+            let unexpired = statusActive.filter { $0.expiresAt! > now }.count
+            return min(availableCount, unexpired)
+        }
+        return availableCount
+    }
+
+    func earliestExpiration(after now: Date = Date()) -> Date? {
+        activeCredits(at: now).compactMap(\.expiresAt).min()
+    }
+}
+
 nonisolated struct PrimaryQuotaState: Sendable, Equatable {
     var snapshot: QuotaSnapshot?
     var error: String?
     var source: QuotaSnapshotSource?
     var refresh = QuotaRefreshState()
+    var resetCredits: ResetCreditsSnapshot? = nil
 }
 
 nonisolated struct QuotaWindow: Sendable, Equatable, Codable {
@@ -347,10 +407,12 @@ nonisolated struct QuotaSnapshot: Sendable, Equatable, Codable {
             carryingReset(for: $0, previousByID: previousByID, now: now) ?? $0
         }
         // Gemini 窗口单独保活
-        if next.geminiWindow?.resetsAt == nil, let prev = previous.geminiWindow, let reset = prev.resetsAt, reset > now {
+        if next.geminiWindow?.resetsAt == nil, !isUnstartedWindow(next.geminiWindow),
+           let prev = previous.geminiWindow, let reset = prev.resetsAt, reset > now {
             next.geminiWindow?.resetsAt = reset
         }
-        if next.geminiWeekly?.resetsAt == nil, let prev = previous.geminiWeekly, let reset = prev.resetsAt, reset > now {
+        if next.geminiWeekly?.resetsAt == nil, !isUnstartedWindow(next.geminiWeekly),
+           let prev = previous.geminiWeekly, let reset = prev.resetsAt, reset > now {
             next.geminiWeekly?.resetsAt = reset
         }
         return next
@@ -368,6 +430,7 @@ nonisolated struct QuotaSnapshot: Sendable, Equatable, Codable {
         now: Date
     ) -> QuotaLimit? {
         guard var limit, limit.window.resetsAt == nil,
+              !isUnstartedWindow(limit.window),
               let previous = previousByID[limit.id],
               previous.kind == limit.kind,
               let reset = previous.window.resetsAt,
@@ -375,6 +438,13 @@ nonisolated struct QuotaSnapshot: Sendable, Equatable, Codable {
         else { return limit }
         limit.window.resetsAt = reset
         return limit
+    }
+
+    /// Antigravity 用量为 0 且没有重置时间，表示窗口尚未开始（解析时已清掉服务端的占位重置时间）。
+    /// 不能沿用上一份快照的重置时间，否则旧占位值会被带回，界面继续显示倒计时。
+    private func isUnstartedWindow(_ window: QuotaWindow?) -> Bool {
+        guard app == .antigravity, let window else { return false }
+        return window.usedPercent == 0 && window.resetsAt == nil
     }
 
     private enum CodingKeys: String, CodingKey {

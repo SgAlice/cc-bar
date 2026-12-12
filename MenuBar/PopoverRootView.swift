@@ -144,7 +144,7 @@ struct PopoverRootView: View {
     /// header 说"刚刷新过"、下面每个服务却挂着报错,自相矛盾;而 `lastSuccessAt`
     /// 冷启动是从缓存的 `updatedAt` 恢复的,完全离线启动也会显示"X 前已刷新"。
     private func headerSubtitle(now: Date) -> String {
-        let states = enabledPrimaryApps.map { appState.refreshState(for: $0) }
+        let states = popoverPrimaryApps.map { appState.refreshState(for: $0) }
         let latest = states.compactMap(\.lastSuccessAt).max()
         let failing = states.contains { $0.lastError != nil }
         let networkDown = Self.allFailuresAreNetwork(states)
@@ -180,8 +180,12 @@ struct PopoverRootView: View {
 
     @ViewBuilder
     private var content: some View {
-        let providers = SettingsStore.shared.orderedProviders.filter {
-            SettingsStore.shared.isProviderEnabled($0.app)
+        let settings = SettingsStore.shared
+        let providers = settings.orderedPopoverProviders.filter {
+            settings.effectivePopoverVisibility(for: $0.app)
+        }
+        let hasAnyEnabledProvider = settings.orderedProviders.contains {
+            settings.isProviderEnabled($0.app)
         }
         let hasImported = appState.importedCodexAccounts.contains(where: \.visibleInPopover)
         let includesCodex = providers.contains(where: { $0.app == .codex })
@@ -192,10 +196,14 @@ struct PopoverRootView: View {
 
         if providers.isEmpty && !hasImported {
             VStack(spacing: 6) {
-                Text(tr("No agents turned on", "未开启任何 Agent"))
+                Text(hasAnyEnabledProvider
+                    ? tr("No agents shown in Popover", "未在弹出面板中显示任何 Agent")
+                    : tr("No agents turned on", "未开启任何 Agent"))
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
-                Text(tr("Turn one on in Settings → Agents & Accounts", "到「设置 → Agent 与账号」开启"))
+                Text(hasAnyEnabledProvider
+                    ? tr("Turn on Popover display in Settings → Agents & Accounts", "到「设置 → Agent 与账号」勾选「弹出面板」")
+                    : tr("Turn one on in Settings → Agents & Accounts", "到「设置 → Agent 与账号」开启"))
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
             }
@@ -225,9 +233,8 @@ struct PopoverRootView: View {
         }
     }
 
-    private func providerSubtitle(for app: QuotaApp) -> String {
+    private func providerHeaderMeta(for app: QuotaApp) -> ProviderHeaderMeta {
         let showsEmail = !SettingsStore.shared.privacyMode && SettingsStore.shared.popoverShowsEmail
-        var parts: [String] = []
         let email: String?
         let plan: String?
         let fallback: String
@@ -258,11 +265,18 @@ struct PopoverRootView: View {
             plan = nil
             fallback = "OpenCode"
         }
-        // 每个服务只有一个主账号，隐私模式或关闭「弹出面板显示邮箱」时直接不显示邮箱，不必换成「账号 NN」。
-        if showsEmail, let email, !email.isEmpty { parts.append(email) }
-        if let plan, !plan.isEmpty { parts.append(plan) }
-        if parts.isEmpty { parts.append(fallback) }
-        return parts.joined(separator: " · ")
+        return ProviderHeaderMeta(
+            plan: nonEmptyText(plan),
+            email: showsEmail ? nonEmptyText(email) : nil,
+            fallback: fallback
+        )
+    }
+
+    private func nonEmptyText(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 
     private func primaryServiceBlock(
@@ -272,11 +286,12 @@ struct PopoverRootView: View {
         return ServiceBlockView(
             app: provider.app,
             title: provider.title,
-            subtitle: providerSubtitle(for: provider.app),
+            headerMeta: providerHeaderMeta(for: provider.app),
             tint: provider.app.tintColor,
             logoName: provider.logoName,
             fallback: provider.fallback,
             snapshot: snap,
+            resetCredits: appState.resetCredits(for: provider.app),
             error: providerDisplayError(for: provider.app),
             periodSpend: periodSpend(for: provider.app),
             periodIsBillingCycle: cursorCycleBounds(for: provider.app) != nil,
@@ -379,7 +394,7 @@ struct PopoverRootView: View {
     /// 由 `storeXxx` 清空,所以它非空就等于"最近一次尝试没成功"。
     private var headerState: CCRefreshState? {
         let settings = SettingsStore.shared
-        let states = enabledPrimaryApps.map { appState.refreshState(for: $0) }
+        let states = popoverPrimaryApps.map { appState.refreshState(for: $0) }
         guard !states.isEmpty else { return nil }
         let latest = states.compactMap(\.lastSuccessAt).max()
         let failing = states.contains { $0.lastError != nil }
@@ -402,7 +417,7 @@ struct PopoverRootView: View {
     /// 状态点 tooltip。失败态用专门文案,而不是只说"数据陈旧"——用户需要知道
     /// 看到的数字是上一次成功留下的,不是现在的。
     private func headerStateTooltip(_ state: CCRefreshState) -> String {
-        let states = enabledPrimaryApps.map { appState.refreshState(for: $0) }
+        let states = popoverPrimaryApps.map { appState.refreshState(for: $0) }
         guard states.contains(where: { $0.lastError != nil }) else { return state.tooltip }
         if Self.allFailuresAreNetwork(states) {
             return tr(
@@ -416,9 +431,9 @@ struct PopoverRootView: View {
         )
     }
 
-    private var enabledPrimaryApps: [QuotaApp] {
-        SettingsStore.shared.orderedProviders.compactMap {
-            SettingsStore.shared.isProviderEnabled($0.app) ? $0.app : nil
+    private var popoverPrimaryApps: [QuotaApp] {
+        SettingsStore.shared.orderedPopoverProviders.compactMap {
+            SettingsStore.shared.effectivePopoverVisibility(for: $0.app) ? $0.app : nil
         }
     }
 
@@ -485,16 +500,174 @@ struct PopoverRootView: View {
     }
 }
 
+// MARK: - Reset Credits Formatting & Badge
+
+enum ResetCreditsFormatting {
+    static func displayTitle(for credit: ResetCreditItem) -> String {
+        let raw = credit.title.isEmpty ? credit.status : credit.title
+        if raw == "Full reset" || raw == "full_reset" {
+            return tr("Full reset (weekly + 5-hour)", "完全重置（每周 + 5 小时）")
+        }
+        return raw
+    }
+
+    static func tooltip(for snapshot: ResetCreditsSnapshot, now: Date = Date()) -> String {
+        let count = snapshot.effectiveAvailableCount(at: now)
+        if let earliest = snapshot.earliestExpiration(after: now) {
+            let dateText = compactExpiry(earliest, now: now)
+            return tr(
+                "\(count) \(count == 1 ? "reset credit" : "reset credits") available · earliest expires \(dateText)",
+                "可用 \(count) 次额度重置 · 最早 \(dateText) 到期"
+            )
+        }
+        return tr(
+            "\(count) \(count == 1 ? "reset credit" : "reset credits") available",
+            "可用 \(count) 次额度重置"
+        )
+    }
+
+    static func compactExpiry(_ date: Date, now: Date = Date()) -> String {
+        let sameYear = Calendar.current.component(.year, from: date) == Calendar.current.component(.year, from: now)
+        let formatter = sameYear ? sameYearFormatter : crossYearFormatter
+        return formatter.string(from: date)
+    }
+
+    private static let sameYearFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MM-dd HH:mm"
+        return f
+    }()
+
+    private static let crossYearFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+}
+
+struct ResetCreditsBadgeButton: View {
+    enum Style {
+        case regular
+        case compact
+    }
+
+    let snapshot: ResetCreditsSnapshot
+    let isExpanded: Bool
+    var style: Style = .regular
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        let count = snapshot.effectiveAvailableCount()
+        Button(action: action) {
+            HStack(spacing: style == .regular ? 3 : 2) {
+                Image(systemName: "arrow.counterclockwise")
+                    .font(.system(size: style == .regular ? 9 : 8, weight: .semibold))
+                Text("\(count)")
+                    .font(.system(size: style == .regular ? 10.5 : 9.5, weight: .medium))
+                    .monospacedDigit()
+            }
+            .foregroundStyle(isExpanded || isHovered ? .primary : .secondary)
+            .padding(.horizontal, style == .regular ? 5.5 : 4)
+            .padding(.vertical, style == .regular ? 2 : 1)
+            .background(
+                RoundedRectangle(cornerRadius: style == .regular ? 4.5 : 3.5, style: .continuous)
+                    .fill(Color.primary.opacity(isExpanded ? 0.11 : (isHovered ? 0.09 : 0.06)))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .pointingHandCursor()
+        .fixedSize()
+        .onHover { isHovered = $0 }
+        .help(ResetCreditsFormatting.tooltip(for: snapshot))
+    }
+}
+
+struct ResetCreditsInlinePanel: View {
+    let snapshot: ResetCreditsSnapshot
+
+    private let maxVisibleCredits = 5
+
+    var body: some View {
+        let now = Date()
+        let count = snapshot.effectiveAvailableCount(at: now)
+        let active = snapshot.activeCredits(at: now)
+        let visible = Array(active.prefix(maxVisibleCredits))
+        let hiddenCount = max(0, active.count - visible.count)
+
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Text(tr("Reset Credits", "额度重置次数"))
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                Text(tr("\(count) available", "可用 \(count) 次"))
+                    .font(.system(size: 10, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+
+            ForEach(Array(visible.enumerated()), id: \.offset) { _, credit in
+                HStack(spacing: 8) {
+                    Text(ResetCreditsFormatting.displayTitle(for: credit))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color.primary.opacity(0.85))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    if let expiresAt = credit.expiresAt {
+                        let stamp = ResetCreditsFormatting.compactExpiry(expiresAt, now: now)
+                        Text(tr("Exp \(stamp)", "\(stamp) 到期"))
+                            .font(.system(size: 10))
+                            .monospacedDigit()
+                            .foregroundStyle(.tertiary)
+                            .fixedSize()
+                    }
+                }
+            }
+
+            if hiddenCount > 0 {
+                Text(tr("+\(hiddenCount) more in Settings", "其余 \(hiddenCount) 条请在设置中查看"))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.primary.opacity(0.035))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
+        )
+    }
+}
+
 // MARK: - ServiceBlockView
+
+private struct ProviderHeaderMeta {
+    var plan: String?
+    var email: String?
+    var fallback: String
+}
 
 private struct ServiceBlockView: View {
     let app: QuotaApp
     let title: String
-    let subtitle: String
+    let headerMeta: ProviderHeaderMeta
     let tint: Color
     let logoName: String
     let fallback: String
     let snapshot: QuotaSnapshot?
+    let resetCredits: ResetCreditsSnapshot?
     let error: String?
     let periodSpend: Decimal?
     /// true 时第二项费用是本计费周期（本期），否则是自然周（本周）。
@@ -503,12 +676,18 @@ private struct ServiceBlockView: View {
     let serviceStatus: ServiceStatus?
     let showsCost: Bool
 
+    @State private var isResetCreditsExpanded = false
+
     var body: some View {
+        let resetCount = resetCredits?.effectiveAvailableCount() ?? 0
         VStack(alignment: .leading, spacing: 12) {
             headerRow
             bodyRow
             ForEach(compactLimits) { limit in
                 compactLimitRow(limit)
+            }
+            if isResetCreditsExpanded, let resetCredits, resetCount > 0 {
+                ResetCreditsInlinePanel(snapshot: resetCredits)
             }
             if let message = shortError(error) {
                 HStack(alignment: .top, spacing: 5) {
@@ -532,14 +711,20 @@ private struct ServiceBlockView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: resetCount) { _, newCount in
+            if newCount == 0 {
+                isResetCreditsExpanded = false
+            }
+        }
     }
 
     private var headerRow: some View {
-        HStack(spacing: 9) {
+        let resetCount = resetCredits?.effectiveAvailableCount() ?? 0
+        return HStack(spacing: 9) {
             ServiceTile(logoName: logoName, fallback: fallback, tint: tint)
 
             // 服务名与副标题之间用固定 8pt 间距，不用空格字符（空格宽度随字体变化）；
-            // 宽度不够时只截断副标题，服务名保持完整。
+            // 有邮箱时套餐固定不截断、只截断邮箱，避免长邮箱把套餐和角标挤掉。
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(title)
                     .font(.system(size: 13, weight: .semibold))
@@ -547,23 +732,70 @@ private struct ServiceBlockView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .layoutPriority(1)
-                Text(subtitle)
+                headerSubtitleView
+            }
+
+            Spacer(minLength: 4)
+
+            if resetCount > 0 || serviceStatus != nil {
+                HStack(spacing: 6) {
+                    if let resetCredits, resetCount > 0 {
+                        ResetCreditsBadgeButton(
+                            snapshot: resetCredits,
+                            isExpanded: isResetCreditsExpanded,
+                            style: .regular
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                isResetCreditsExpanded.toggle()
+                            }
+                        }
+                    }
+
+                    // `.unknown` 也要显示(灰点):它现在还承担"本机拉不到 statuspage"这一档,
+                    // 直接隐藏会让用户以为功能没了,而继续显示绿点则是在说一件不成立的事。
+                    if let status = serviceStatus {
+                        Circle()
+                            .fill(status.indicator.dotColor)
+                            .frame(width: 6, height: 6)
+                            .help(serviceStatusTooltip(status))
+                    }
+                }
+                .layoutPriority(1)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var headerSubtitleView: some View {
+        if let email = headerMeta.email, let plan = headerMeta.plan {
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                Text(plan)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
+                Text(" · ")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                Text(email)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
-
-            Spacer(minLength: 0)
-
-            // `.unknown` 也要显示(灰点):它现在还承担"本机拉不到 statuspage"这一档,
-            // 直接隐藏会让用户以为功能没了,而继续显示绿点则是在说一件不成立的事。
-            if let status = serviceStatus {
-                Circle()
-                    .fill(status.indicator.dotColor)
-                    .frame(width: 6, height: 6)
-                    .help(serviceStatusTooltip(status))
-            }
+        } else if let email = headerMeta.email {
+            Text(email)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        } else {
+            Text(headerMeta.plan ?? headerMeta.fallback)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
         }
     }
 

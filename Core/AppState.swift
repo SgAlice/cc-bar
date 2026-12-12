@@ -173,6 +173,9 @@ final class AppState {
     var importedCodexSources: [String: QuotaSnapshotSource] = [:]
     var importedCodexErrors: [String: String] = [:]
     var importedCodexRefreshStates: [String: QuotaRefreshState] = [:]
+    var importedCodexResetCredits: [String: ResetCreditsSnapshot] = [:]
+    @ObservationIgnored private var codexResetCreditsAttempt: ResetCreditsRefreshPolicy.Attempt?
+    @ObservationIgnored private var importedCodexResetCreditsAttempts: [String: ResetCreditsRefreshPolicy.Attempt] = [:]
 
     /// 主窗口当前 tab,允许 ⌘1 / ⌘, 等命令从外部驱动切换
     var mainTab: MainTab = .stats
@@ -366,7 +369,7 @@ final class AppState {
         guard !isPreparingForTermination, settings.quotaAlertRuntimeVersion == observation.settingsVersion else { return nil }
         let app = observation.raw.app
         if observation.entry == "primary:\(app.rawValue)" {
-            guard settings.isProviderEnabled(app), primaryQuotaAlertVersion(for: app) == observation.entryVersion,
+            guard settings.isQuotaActive(for: app), primaryQuotaAlertVersion(for: app) == observation.entryVersion,
                   primaryQuotaAlertIdentity(for: app) == observation.identity else { return nil }
             return QuotaAlertDisplayContext(name: primaryQuotaAlertName(for: app), privacyKey: observation.entry)
         }
@@ -531,6 +534,32 @@ final class AppState {
         scheduler.setUsageInterval(settings.usageInterval.seconds)
     }
 
+    static func snapshotQuotaActivity(settings: SettingsStore = .shared) -> [QuotaApp: Bool] {
+        Dictionary(uniqueKeysWithValues: QuotaApp.allCases.map { ($0, settings.isQuotaActive(for: $0)) })
+    }
+
+    func handleQuotaActivityChanges(previousActive: [QuotaApp: Bool]) {
+        let settings = SettingsStore.shared
+        var needsRefresh = false
+        for (app, wasActive) in previousActive {
+            let isNowActive = settings.isQuotaActive(for: app)
+            if !wasActive && isNowActive {
+                needsRefresh = true
+            } else if wasActive && !isNowActive {
+                quotaNotifications.removeNotifications(
+                    accountKey: QuotaAlertIdentity.digest(["primary:\(app.rawValue)"])
+                )
+            }
+        }
+        if needsRefresh {
+            Task { await refreshQuotas(reason: .userInitiated) }
+        }
+    }
+
+    func handleQuotaActivityChange(for app: QuotaApp, wasActive: Bool) {
+        handleQuotaActivityChanges(previousActive: [app: wasActive])
+    }
+
     func refreshNow() async {
         guard beginStateOperation() else { return }
         defer { activeStateOperations -= 1 }
@@ -557,22 +586,24 @@ final class AppState {
         defer { activeStateOperations -= 1 }
         quotaRefreshBatchDepth += 1
         defer { endQuotaRefreshBatch() }
+        let settings = SettingsStore.shared
         let plan = QuotaRefreshPlan.make(
-            showCodex: SettingsStore.shared.showCodex,
-            showClaude: SettingsStore.shared.showClaude,
-            showAntigravity: SettingsStore.shared.showAntigravity,
-            // Cursor 额度展示与远端统计可分别启用；任一入口启用后才允许网络刷新。
+            showCodex: settings.isQuotaActive(for: .codex),
+            showClaude: settings.isQuotaActive(for: .claude),
+            showAntigravity: settings.isQuotaActive(for: .antigravity),
+            showCursor: settings.isQuotaActive(for: .cursor),
+            // Cursor 额度展示与远端统计可分别启用；统计开启时照常拉取远端用量，
             // 这里刻意读用户偏好而不是 isUsageServiceEffectivelyVisible：后者依赖账号检测结果，
             // 账号一旦丢失就会把刷新链路一起关掉，从而再也检测不回来。
-            showCursor: SettingsStore.shared.isProviderEnabled(.cursor)
-                || SettingsStore.shared.isUsageServiceVisible(.cursor),
-            showCommandCode: SettingsStore.shared.isProviderEnabled(.commandCode),
-            showOpenCodeGo: SettingsStore.shared.isProviderEnabled(.opencodeGo),
+            showCursorUsage: settings.isUsageServiceVisible(.cursor),
+            showCommandCode: settings.isQuotaActive(for: .commandCode),
+            showOpenCodeGo: settings.isQuotaActive(for: .opencodeGo),
             hasVisibleImported: importedCodexAccounts.contains(where: \.visibleInPopover)
         )
         AppLog.debug(.quota, """
             refresh plan reason=\(reason) codex=\(plan.refreshCodex) claude=\(plan.refreshClaude) \
             antigravity=\(plan.refreshAntigravity) cursor=\(plan.refreshCursor) \
+            cursorUsage=\(plan.refreshCursorUsage) \
             commandCode=\(plan.refreshCommandCode) opencodeGo=\(plan.refreshOpenCodeGo) \
             imported=\(plan.refreshImported)
             """)
@@ -580,7 +611,7 @@ final class AppState {
         if plan.refreshCodex { await loadCodex() }
         if plan.refreshClaude { await loadClaude() }
         if plan.refreshAntigravity { await loadAntigravity() }
-        if plan.refreshCursor {
+        if plan.needsCursorAuth {
             await loadCursor()
             handleCursorAccessRequest()
         }
@@ -615,15 +646,19 @@ final class AppState {
                     await self?.loadAntigravityQuota(reason: reason)
                 }
             }
-            if plan.refreshCursor {
+            if plan.needsCursorAuth {
                 group.addTask { [weak self] in
                     guard let self else { return }
-                    await self.loadCursorQuota(reason: reason)
-                    // 远端用量与额度是两个独立接口：usage-summary 失败、限流退避或返回空额度时，
+                    if plan.refreshCursor {
+                        await self.loadCursorQuota(reason: reason)
+                    }
+                    // 远端用量与额度是两个独立接口：usage-summary 失败、限流退避、停用额度或返回空额度时，
                     // get-filtered-usage-events 仍应照常拉取，否则统计页会永远停在"暂不可用"。
                     // 节流由 UsageService 自己的 inFlight / backoff 负责，不复用额度的刷新门禁。
-                    let snapshot = await self.cursorQuota
-                    await self.refreshCursorRemoteUsage(snapshot: snapshot)
+                    if plan.refreshCursorUsage {
+                        let snapshot = await self.cursorQuota
+                        await self.refreshCursorRemoteUsage(snapshot: snapshot)
+                    }
                 }
             }
             if plan.refreshCommandCode {
@@ -786,7 +821,11 @@ final class AppState {
             state.source = .cache
             state.refresh.lastSuccessAt = record.updatedAt
             state.refresh.source = .cache
+            state.resetCredits = record.resetCredits
             primaryQuotaStates[app] = state
+            if app == .codex, let resetCredits = record.resetCredits {
+                codexResetCreditsAttempt = ResetCreditsRefreshPolicy.Attempt(at: resetCredits.fetchedAt, succeeded: true)
+            }
         }
         for (id, record) in quotaCache.importedCodex ?? [:] {
             importedCodexQuotas[id] = record.snapshot
@@ -795,6 +834,10 @@ final class AppState {
             state.lastSuccessAt = record.updatedAt
             state.source = .cache
             importedCodexRefreshStates[id] = state
+            if let resetCredits = record.resetCredits {
+                importedCodexResetCredits[id] = resetCredits
+                importedCodexResetCreditsAttempts[id] = ResetCreditsRefreshPolicy.Attempt(at: resetCredits.fetchedAt, succeeded: true)
+            }
         }
     }
 
@@ -812,6 +855,10 @@ final class AppState {
 
     func refreshState(for app: QuotaApp) -> QuotaRefreshState {
         primaryQuotaStates[app]?.refresh ?? QuotaRefreshState()
+    }
+
+    func resetCredits(for app: QuotaApp) -> ResetCreditsSnapshot? {
+        primaryQuotaStates[app]?.resetCredits
     }
 
     private func updatePrimaryState(_ app: QuotaApp, _ update: (inout PrimaryQuotaState) -> Void) {
@@ -901,6 +948,8 @@ final class AppState {
         importedCodexSources = importedCodexSources.filter { alive.contains($0.key) }
         importedCodexErrors = importedCodexErrors.filter { alive.contains($0.key) }
         importedCodexRefreshStates = importedCodexRefreshStates.filter { alive.contains($0.key) }
+        importedCodexResetCredits = importedCodexResetCredits.filter { alive.contains($0.key) }
+        importedCodexResetCreditsAttempts = importedCodexResetCreditsAttempts.filter { alive.contains($0.key) }
         var importedCache = quotaCache.importedCodex ?? [:]
         importedCache = importedCache.filter { alive.contains($0.key) }
         quotaCache.importedCodex = importedCache.isEmpty ? nil : importedCache
@@ -1078,6 +1127,11 @@ final class AppState {
         return importedCodexRefreshStates[account.id] ?? QuotaRefreshState()
     }
 
+    func importedCodexResetCredits(for account: ImportedCodexAccount) -> ResetCreditsSnapshot? {
+        if importedCodexAccountMirrorsPrimary(account) { return resetCredits(for: .codex) }
+        return importedCodexResetCredits[account.id]
+    }
+
     /// 对所有 `visibleInPopover` 为 true 的导入账号并发拉一遍配额,并发上限 3。
     private func loadAllImportedCodexQuotas(
         reason: QuotaRefreshReason,
@@ -1156,22 +1210,32 @@ final class AppState {
             let knownUser = importedCodexUserId(from: account)
             if let actual = fetched.accountId, actual != account.chatgptAccountId { return }
             if let knownUser, let actual = fetched.userId, knownUser != actual { return }
+            let previousSnapshot = importedCodexQuotas[account.id]
             storeImportedCodex(id: account.id, snapshot: fetched.snapshot, source: .api)
             let identity = QuotaAlertIdentity(accountID: fetched.accountId ?? account.chatgptAccountId,
                                               userID: fetched.userId ?? knownUser)
             importedAlertIdentities[account.id] = identity
             observeQuota(raw: fetched.snapshot, entry: account.id, identity: identity,
                          entryVersion: alertEntryVersion, settingsVersion: alertSettingsVersion)
+            await refreshImportedCodexResetCreditsIfNeeded(
+                account: account,
+                accessToken: activeToken,
+                previousSnapshot: previousSnapshot,
+                currentSnapshot: importedCodexQuotas[account.id] ?? fetched.snapshot,
+                reason: reason,
+                alertEntryVersion: alertEntryVersion
+            )
         case .failure(let err):
             markImportedCodexFailure(id: account.id, message: err.userMessage, error: err)
         }
     }
 
     /// 按需拉取指定导入账号的额外「Full reset」credit(wham/rate-limit-reset-credits)。
-    /// 懒加载:仅供设置页展开时调用一次,不接入 Scheduler 定时刷新,也不写入持久化快照。
+    /// 兼供设置页弹窗与低频同步共用，成功时写回内存状态与缓存。
     func fetchImportedCodexResetCredits(account: ImportedCodexAccount) async -> Result<CodexResetCreditsClient.Fetched, QuotaError> {
         guard beginStateOperation() else { return .failure(.transport("CCBar is preparing to quit")) }
         defer { activeStateOperations -= 1 }
+        let alertEntryVersion = importedAlertEntryVersions[account.id, default: 0]
         guard let tokens = ImportedCodexStore.loadTokens(accountId: account.id) else {
             return .failure(.missingToken)
         }
@@ -1192,18 +1256,27 @@ final class AppState {
                 return .failure(err)
             }
         }
-        return await CodexResetCreditsClient.fetch(
+        let result = await CodexResetCreditsClient.fetch(
             accessToken: activeToken,
             accountId: isPAT ? nil : account.chatgptAccountId
         )
+        if case .success(let fetched) = result,
+           importedAlertEntryVersions[account.id, default: 0] == alertEntryVersion,
+           importedCodexAccounts.contains(where: { $0.id == account.id }) {
+            let now = Date()
+            storeImportedCodexResetCredits(id: account.id, snapshot: fetched.asSnapshot(fetchedAt: now))
+            importedCodexResetCreditsAttempts[account.id] = ResetCreditsRefreshPolicy.Attempt(at: now, succeeded: true)
+            scheduleQuotaPersistenceFlush()
+        }
+        return result
     }
 
     /// 按需拉取当前 CLI 主账号的额外「Full reset」credit。
-    /// 与 `fetchImportedCodexResetCredits` 对称:懒加载,仅供设置页展开时调用一次,
-    /// 不接入 Scheduler 定时刷新,也不写入持久化快照。
+    /// 与 `fetchImportedCodexResetCredits` 对称，成功时写回内存状态与缓存。
     func fetchCodexResetCredits() async -> Result<CodexResetCreditsClient.Fetched, QuotaError> {
         guard beginStateOperation() else { return .failure(.transport("CCBar is preparing to quit")) }
         defer { activeStateOperations -= 1 }
+        let alertEntryVersion = codexAlertEntryVersion
         guard let account = codexAccount, let token = account.accessToken else {
             return .failure(.missingToken)
         }
@@ -1223,17 +1296,113 @@ final class AppState {
                 return .failure(err)
             }
         }
-        return await CodexResetCreditsClient.fetch(
+        let result = await CodexResetCreditsClient.fetch(
             accessToken: activeToken,
             accountId: account.isPersonalAccessToken ? nil : account.accountId
         )
+        if case .success(let fetched) = result, codexAlertEntryVersion == alertEntryVersion {
+            let now = Date()
+            storeCodexResetCredits(fetched.asSnapshot(fetchedAt: now))
+            codexResetCreditsAttempt = ResetCreditsRefreshPolicy.Attempt(at: now, succeeded: true)
+            scheduleQuotaPersistenceFlush()
+        }
+        return result
+    }
+
+    private func refreshCodexResetCreditsIfNeeded(
+        account: CodexAccount,
+        accessToken: String,
+        previousSnapshot: QuotaSnapshot?,
+        currentSnapshot: QuotaSnapshot,
+        reason: QuotaRefreshReason,
+        alertEntryVersion: UInt64
+    ) async {
+        let now = Date()
+        guard ResetCreditsRefreshPolicy.shouldRefresh(
+            attempt: codexResetCreditsAttempt,
+            currentCredits: resetCredits(for: .codex),
+            previousQuota: previousSnapshot,
+            currentQuota: currentSnapshot,
+            reason: reason,
+            now: now
+        ) else { return }
+
+        codexResetCreditsAttempt = ResetCreditsRefreshPolicy.Attempt(at: now, succeeded: false)
+        let result = await CodexResetCreditsClient.fetch(
+            accessToken: accessToken,
+            accountId: account.isPersonalAccessToken ? nil : account.accountId
+        )
+        guard codexAlertEntryVersion == alertEntryVersion else { return }
+        switch result {
+        case .success(let fetched):
+            let finishedAt = Date()
+            storeCodexResetCredits(fetched.asSnapshot(fetchedAt: finishedAt))
+            codexResetCreditsAttempt = ResetCreditsRefreshPolicy.Attempt(at: finishedAt, succeeded: true)
+        case .failure(let err):
+            AppLog.info(.quota, "codex reset credits fetch failed: \(Redact.message(err.userMessage))")
+        }
+    }
+
+    private func refreshImportedCodexResetCreditsIfNeeded(
+        account: ImportedCodexAccount,
+        accessToken: String,
+        previousSnapshot: QuotaSnapshot?,
+        currentSnapshot: QuotaSnapshot,
+        reason: QuotaRefreshReason,
+        alertEntryVersion: UInt64
+    ) async {
+        let now = Date()
+        guard ResetCreditsRefreshPolicy.shouldRefresh(
+            attempt: importedCodexResetCreditsAttempts[account.id],
+            currentCredits: importedCodexResetCredits[account.id],
+            previousQuota: previousSnapshot,
+            currentQuota: currentSnapshot,
+            reason: reason,
+            now: now
+        ) else { return }
+
+        importedCodexResetCreditsAttempts[account.id] = ResetCreditsRefreshPolicy.Attempt(at: now, succeeded: false)
+        let isPAT = account.isPersonalAccessToken == true
+        let result = await CodexResetCreditsClient.fetch(
+            accessToken: accessToken,
+            accountId: isPAT ? nil : account.chatgptAccountId
+        )
+        guard importedAlertEntryVersions[account.id, default: 0] == alertEntryVersion,
+              importedCodexAccounts.contains(where: { $0.id == account.id && $0.visibleInPopover }) else { return }
+        switch result {
+        case .success(let fetched):
+            let finishedAt = Date()
+            storeImportedCodexResetCredits(id: account.id, snapshot: fetched.asSnapshot(fetchedAt: finishedAt))
+            importedCodexResetCreditsAttempts[account.id] = ResetCreditsRefreshPolicy.Attempt(at: finishedAt, succeeded: true)
+        case .failure(let err):
+            AppLog.info(.quota, "imported codex reset credits fetch failed: \(Redact.message(err.userMessage))")
+        }
+    }
+
+    private func storeCodexResetCredits(_ snapshot: ResetCreditsSnapshot) {
+        updatePrimaryState(.codex) { $0.resetCredits = snapshot }
+        if var record = quotaCache.providers[.codex] {
+            record.resetCredits = snapshot
+            quotaCache.providers[.codex] = record
+            saveQuotaCache()
+        }
+    }
+
+    private func storeImportedCodexResetCredits(id: String, snapshot: ResetCreditsSnapshot) {
+        importedCodexResetCredits[id] = snapshot
+        if var cache = quotaCache.importedCodex, var record = cache[id] {
+            record.resetCredits = snapshot
+            cache[id] = record
+            quotaCache.importedCodex = cache
+            saveQuotaCache()
+        }
     }
 
     /// 判断某导入账号是否与当前 CLI 主账号是同一身份(accountId 相等,且 userId 相等或有一方缺失)。
     /// 展示层(Popover / 统计页)据此对同一身份去重,只显示一次;设置页作为管理界面不去重。
     func importedCodexAccountMirrorsPrimary(_ account: ImportedCodexAccount) -> Bool {
-        // 主 Provider 关闭时不能镜像内存里的旧快照；可见导入账号必须用自己的凭据独立刷新。
-        guard SettingsStore.shared.showCodex else { return false }
+        // 主 Provider 停刷时不能镜像内存里的旧快照；可见导入账号必须用自己的凭据独立刷新。
+        guard SettingsStore.shared.isQuotaActive(for: .codex) else { return false }
         return importedCodexIdentityMatchesPrimary(account)
     }
 
@@ -1263,6 +1432,7 @@ final class AppState {
         importedCodexSources[id] = codexQuotaSource
         importedCodexErrors[id] = codexQuotaError
         importedCodexRefreshStates[id] = codexRefreshState
+        importedCodexResetCredits[id] = resetCredits(for: .codex)
 
         if let snapshot = codexQuota, codexQuotaSource == .api {
             recordImportedCodexQuotaHistory(
@@ -1347,7 +1517,12 @@ final class AppState {
         importedCodexRefreshStates[id] = state
 
         var cache = quotaCache.importedCodex ?? [:]
-        cache[id] = QuotaCacheRecord(snapshot: mergedSnapshot, source: source, updatedAt: updatedAt)
+        cache[id] = QuotaCacheRecord(
+            snapshot: mergedSnapshot,
+            source: source,
+            updatedAt: updatedAt,
+            resetCredits: importedCodexResetCredits[id]
+        )
         quotaCache.importedCodex = cache
         saveQuotaCache()
         recordImportedCodexQuotaHistory(id: id, snapshot: mergedSnapshot, sampledAt: updatedAt)
@@ -1625,6 +1800,8 @@ final class AppState {
         codexQuota = nil
         codexQuotaSource = nil
         codexQuotaError = nil
+        updatePrimaryState(.codex) { $0.resetCredits = nil }
+        codexResetCreditsAttempt = nil
         resetPrimaryQuotaRefreshState(.codex)
         quotaCache.codex = nil
         saveQuotaCache()
@@ -1796,6 +1973,7 @@ final class AppState {
         claudeQuota = nil
         claudeQuotaSource = nil
         claudeQuotaError = nil
+        updatePrimaryState(.claude) { $0.resetCredits = nil }
         resetPrimaryQuotaRefreshState(.claude)
         quotaCache.claude = nil
         saveQuotaCache()
@@ -1854,7 +2032,7 @@ final class AppState {
         // 登录态加密时要读钥匙串：Cursor 开着，或用户已走过授权说明时才读；
         // 否则启动时的登录态检测会为一个没开启的服务弹授权框。
         let settings = SettingsStore.shared
-        let allowKeychainRead = settings.isProviderEnabled(.cursor)
+        let allowKeychainRead = settings.isQuotaActive(for: .cursor)
             || settings.isUsageServiceVisible(.cursor)
             || CursorAuth.hasExplainedAccess
         do {
@@ -2114,6 +2292,7 @@ final class AppState {
                 }
                 codexAccount = account
             }
+            let previousSnapshot = codexQuota
             storeQuota(.codex, snapshot: fetched.snapshot, source: .api)
             // OAuth 缺少 user 时也采用接口回填；已知身份冲突则不产生提醒。
             if nonEmpty(fetched.accountId).map({ $0 == account.accountId }) ?? true,
@@ -2124,6 +2303,14 @@ final class AppState {
                                   identity: QuotaAlertIdentity(accountID: account.accountId, userID: account.chatgptUserId),
                                   entryVersion: codexAlertEntryVersion, settingsVersion: alertSettingsVersion)
             }
+            await refreshCodexResetCreditsIfNeeded(
+                account: account,
+                accessToken: activeToken,
+                previousSnapshot: previousSnapshot,
+                currentSnapshot: codexQuota ?? fetched.snapshot,
+                reason: reason,
+                alertEntryVersion: alertEntryVersion
+            )
         case .failure(let err):
             markQuotaFailure(.codex, err.userMessage, error: err)
         }
@@ -2558,7 +2745,8 @@ final class AppState {
             snapshot: mergedSnapshot,
             source: source,
             updatedAt: updatedAt,
-            accountID: accountID
+            accountID: accountID,
+            resetCredits: primaryQuotaStates[app]?.resetCredits
         )
         saveQuotaCache()
         // 额度历史与周期记录都只记 Codex、Claude、Antigravity（周期只取 Gemini 共享池）。
@@ -2748,7 +2936,7 @@ final class AppState {
         let settings = SettingsStore.shared
         var lines: [(key: String, level: AppLogLevel, text: String)] = []
 
-        if settings.isProviderEnabled(.codex) {
+        if settings.isQuotaActive(for: .codex) {
             if let q = codexQuota {
                 lines.append((
                     "codex", .info,
@@ -2758,7 +2946,7 @@ final class AppState {
                 lines.append(("codex", .warn, "codex fetch failed: \(Redact.message(codexQuotaError))"))
             }
         }
-        if settings.isProviderEnabled(.claude) {
+        if settings.isQuotaActive(for: .claude) {
             if let q = claudeQuota {
                 lines.append((
                     "claude", .info,
@@ -2774,7 +2962,7 @@ final class AppState {
                 lines.append(("claude", .warn, "claude fetch failed: \(Redact.message(claudeQuotaError))"))
             }
         }
-        if settings.isProviderEnabled(.antigravity) {
+        if settings.isQuotaActive(for: .antigravity) {
             if let q = antigravityQuota {
                 var extra = ""
                 if let gw = q.geminiWindow { extra += " GM=\(format(window: gw))" }
@@ -2797,7 +2985,7 @@ final class AppState {
                 ))
             }
         }
-        if settings.isProviderEnabled(.cursor) {
+        if settings.isQuotaActive(for: .cursor) {
             if let q = cursorQuota {
                 lines.append((
                     "cursor", .info,
@@ -2810,7 +2998,7 @@ final class AppState {
                 ))
             }
         }
-        if settings.isProviderEnabled(.commandCode) {
+        if settings.isQuotaActive(for: .commandCode) {
             if let q = commandCodeQuota {
                 lines.append((
                     "commandCode", .info,
@@ -2823,7 +3011,7 @@ final class AppState {
                 ))
             }
         }
-        if settings.isProviderEnabled(.opencodeGo) {
+        if settings.isQuotaActive(for: .opencodeGo) {
             if let q = opencodeGoQuota {
                 lines.append((
                     "opencodeGo", .info,
@@ -2838,7 +3026,7 @@ final class AppState {
         }
         // 远端用量和额度是两个独立接口，失败原因必须单独可见，
         // 否则统计页只剩一句"暂不可用"，无法区分未登录和拉取失败。
-        if settings.isProviderEnabled(.cursor) || settings.isUsageServiceVisible(.cursor) {
+        if settings.isUsageServiceVisible(.cursor) {
             if let error = usageService.cursorRemoteUsageError {
                 lines.append((
                     "cursor.usage", .warn,

@@ -43,9 +43,15 @@ nonisolated enum AntigravityScanner {
     }
 
     /// 2.0 App、IDE、CLI 与迁移 / 备份目录。目录不存在时跳过。
+    ///
+    /// Orca 从 1.4.295 起用 `--app-data-dir` 把每个 agy 会话放进
+    /// `~/Library/Application Support/orca/agy-sessions/<slot>`；
+    /// T3 Code 把每个 agy Provider 实例放进
+    /// `~/.t3/userdata/providers/antigravity/<instance-hash>/<runtime>`（如 `antigravity-acp`）。
+    /// 这里只加父目录，子目录在每轮扫描时展开，避免 cc-bar 启动后新建的会话或实例要重启才可见。
     static func defaultRoots() -> [URL] {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        return [
+        let fixed = [
             ".gemini/antigravity",
             ".gemini/antigravity-cli",
             ".gemini/antigravity-ide",
@@ -53,6 +59,79 @@ nonisolated enum AntigravityScanner {
             ".gemini/antigravity-acp",
             ".config/antigravity",
         ].map { home.appendingPathComponent($0, isDirectory: true) }
+        return fixed + [
+            orcaSessionsDirectory(home: home),
+            t3ProvidersDirectory(home: home),
+        ]
+    }
+
+    static func orcaSessionsDirectory(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        home.appendingPathComponent(
+            "Library/Application Support/orca/agy-sessions", isDirectory: true
+        )
+    }
+
+    static func t3ProvidersDirectory(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        home.appendingPathComponent(
+            ".t3/userdata/providers/antigravity", isDirectory: true
+        )
+    }
+
+    static func isOrcaSessionsDirectory(_ url: URL) -> Bool {
+        url.lastPathComponent == "agy-sessions"
+            && url.deletingLastPathComponent().lastPathComponent == "orca"
+    }
+
+    static func isT3ProvidersDirectory(_ url: URL) -> Bool {
+        let providers = url.deletingLastPathComponent()
+        let userdata = providers.deletingLastPathComponent()
+        let t3 = userdata.deletingLastPathComponent()
+        return url.lastPathComponent == "antigravity"
+            && providers.lastPathComponent == "providers"
+            && userdata.lastPathComponent == "userdata"
+            && t3.lastPathComponent == ".t3"
+    }
+
+    /// 把 Orca / T3 Code 的父目录展开成实际的数据根。子目录会在新对话或新实例启动时出现。
+    static func expandedRoots(_ roots: [URL]) -> [URL] {
+        var result = roots
+        var seen = Set(roots.map { $0.resolvingSymlinksInPath().path })
+        for root in roots {
+            if isOrcaSessionsDirectory(root) {
+                appendConversationRoots(in: root, remainingDepth: 1, to: &result, seen: &seen)
+            } else if isT3ProvidersDirectory(root) {
+                appendConversationRoots(in: root, remainingDepth: 2, to: &result, seen: &seen)
+            }
+        }
+        return result
+    }
+
+    private static func appendConversationRoots(
+        in directory: URL,
+        remainingDepth: Int,
+        to result: inout [URL],
+        seen: inout Set<String>
+    ) {
+        guard remainingDepth > 0,
+              let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
+        let fileManager = FileManager.default
+        for name in names.sorted() {
+            let url = directory.appendingPathComponent(name, isDirectory: true)
+            var isDirectory: ObjCBool = false
+            guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else { continue }
+            if fileManager.fileExists(atPath: url.appendingPathComponent("conversations").path) {
+                if seen.insert(url.resolvingSymlinksInPath().path).inserted {
+                    result.append(url)
+                }
+            } else if remainingDepth > 1 {
+                appendConversationRoots(in: url, remainingDepth: remainingDepth - 1, to: &result, seen: &seen)
+            }
+        }
     }
 
     static func conversationDirectories(roots: [URL]) -> [URL] {
@@ -64,14 +143,15 @@ nonisolated enum AntigravityScanner {
         roots: [URL],
         onProgress: ScanProgressCallback? = nil
     ) -> Result {
+        let scanRoots = expandedRoots(roots)
         let baseline = previous?.version == State.currentVersion ? previous : nil
         var state = baseline ?? State()
         var result = Result()
-        let files = conversationFiles(roots: roots)
+        let files = conversationFiles(roots: scanRoots)
 
-        var titles = loadTitles(roots: roots)
+        var titles = loadTitles(roots: scanRoots)
         for id in files.keys {
-            if let title = annotationTitle(id: id, roots: roots) { titles[id] = title }
+            if let title = annotationTitle(id: id, roots: scanRoots) { titles[id] = title }
         }
         let titleHashes = Dictionary(uniqueKeysWithValues: files.keys.map { id in
             (id, SHA256.hash(data: Data((titles[id] ?? "").utf8)).map { String(format: "%02x", $0) }.joined())
@@ -169,15 +249,17 @@ nonisolated enum AntigravityScanner {
     private static func loadTitles(roots: [URL]) -> [String: String] {
         var titles: [String: String] = [:]
         for root in roots {
-            // GUI 自动标题：SummariesState 的 map<string, CascadeTrajectorySummary>。
-            let summary = root.appendingPathComponent("agyhub_summaries_proto.pb")
-            if let size = (try? FileManager.default.attributesOfItem(atPath: summary.path))?[.size] as? NSNumber,
-               size.intValue <= 32 * 1_048_576, let data = try? Data(contentsOf: summary),
-               let state = Proto.fields(Array(data)) {
-                for bytes in state.allBytes(1) {
-                    guard let entry = Proto.fields(bytes), let id = entry.text(1), titles[id] == nil,
-                          let title = ConversationTitleIndex.clean(entry.message(2)?.text(1)) else { continue }
-                    titles[id] = title
+            // GUI / ACP 自动标题：SummariesState 的 map<string, CascadeTrajectorySummary>。
+            for summaryName in ["agyhub_summaries_proto.pb", "jetbox_summaries_proto.pb"] {
+                let summary = root.appendingPathComponent(summaryName)
+                if let size = (try? FileManager.default.attributesOfItem(atPath: summary.path))?[.size] as? NSNumber,
+                   size.intValue <= 32 * 1_048_576, let data = try? Data(contentsOf: summary),
+                   let state = Proto.fields(Array(data)) {
+                    for bytes in state.allBytes(1) {
+                        guard let entry = Proto.fields(bytes), let id = entry.text(1), titles[id] == nil,
+                              let title = ConversationTitleIndex.clean(entry.message(2)?.text(1)) else { continue }
+                        titles[id] = title
+                    }
                 }
             }
             let url = root.appendingPathComponent("conversation_summaries.db", isDirectory: false)
@@ -584,7 +666,7 @@ nonisolated enum AntigravityScanner {
         if genericNames.contains(model) || model.hasSuffix("-default") || model.contains("-agent") {
             return nil
         }
-        let suffixes = [#"-(thinking|trial|extra-low|high|medium|low|n)$"#, #"-exp(-[a-z0-9]+)?$"#]
+        let suffixes = [#"-(thinking|trial|extra-low|high|medium|low|control|n)$"#, #"-exp(-[a-z0-9]+)?$"#]
         var stripped = true
         while stripped {
             stripped = false
@@ -615,6 +697,10 @@ nonisolated enum AntigravityScanner {
         "gemini-3-flash": "gemini-3-flash-preview",
         "gemini-3.1-pro-preview": "gemini-3.1-pro",
         "model_openai_gpt_oss_120b_medium": "gpt-oss-120b",
+        "gemini-pro-orchestrator": "gemini-4-carbon",
+        "gemini-pro-orchestrator-argon": "gemini-4-argon",
+        "gemini-pro-orchestrator-neon": "gemini-4-neon",
+        "gemini-flash-worker-agy": "gemini-4-hydrogen",
     ]
 
     /// `MODEL_PLACEHOLDER_M<n>`，生成元数据里的模型编号为 1000 + n。
@@ -665,15 +751,15 @@ nonisolated enum AntigravityScanner {
         534: "gemini-4-neon", // Antigravity Context Window Monitor 1.17.2：Neon Low
         535: "gemini-4-neon", // Antigravity Context Window Monitor 1.17.2：Neon XHigh
 
-        // 编排器（Orchestrator）没有单独价格，按其底层模型计价，与 cc-switch 一致。
+        // 编排器 / worker 没有单独价格，按其底层模型计价，与 cc-switch 一致。
         667: "gemini-4-carbon", // Monitor models.ts / antigravity-mobile / antigravity-pulse：Orchestrator (Carbon)
         681: "gemini-4-argon", // Monitor models.ts / antigravity-mobile / antigravity-pulse：Orchestrator (Argon)
         537: "gemini-4-neon", // Monitor 1.17.2 / ceshine parser.py：Orchestrator (Neon)
+        669: "gemini-4-hydrogen", // cc-switch native_models.rs：gemini-flash-worker-agy → Hydrogen
 
         // 以下编号不映射，resolveModel 返回 nil（记 unknown、不查价）：
         // - 464：仅 ceshine 记为 Hydrogen XHigh，gproxy 未列，单源
         // - 668：仅 ceshine 记为 gemini-pro-orchestrator-g1-pro，单源
-        // - 669：Monitor / cockpit-tools 记为 gemini-flash-worker-agy，归到哪个底层模型只有 cc-switch 一家
     ]
 
     /// 早期版本直接写的模型编号。

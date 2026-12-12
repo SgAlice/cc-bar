@@ -427,6 +427,15 @@ nonisolated enum AntigravityQuotaClient {
             }
         }
 
+        fiveHour = clearingPlaceholderReset(fiveHour)
+        weekly = clearingPlaceholderReset(weekly)
+        geminiWindow = clearingPlaceholderReset(geminiWindow)
+        geminiWeekly = clearingPlaceholderReset(geminiWeekly)
+        argonWeekly = clearingPlaceholderReset(argonWeekly)
+        carbonWeekly = clearingPlaceholderReset(carbonWeekly)
+        claude5h = clearingPlaceholderReset(claude5h)
+        claudeWeekly = clearingPlaceholderReset(claudeWeekly)
+
         let primaryLimit: QuotaLimit?
         let secondaryLimit: QuotaLimit?
         let auxiliaryLimits: [QuotaLimit]
@@ -605,6 +614,16 @@ nonisolated enum AntigravityQuotaClient {
     }
 
     // MARK: - Helpers
+
+    /// 窗口在首次使用后才开始计时。未开始时服务端仍会返回占位 `resetTime`
+    /// （有时是「请求时刻 + 窗口时长」，有时在旧周期刚结束的过渡期内直接沿用「上一轮重置时刻 + 窗口时长」）。
+    /// 只要用量为 0 即视为尚未真正开启计时，统一清空 `resetsAt`，界面据此显示「尚未使用」，
+    /// 与 `QuotaCycleStore` 按 `usedPercent <= 0` 不建周期保持一致。
+    private static func clearingPlaceholderReset(_ window: QuotaWindow?) -> QuotaWindow? {
+        guard var window, window.usedPercent == 0 else { return window }
+        window.resetsAt = nil
+        return window
+    }
 
     private static func remainingFraction(in bucket: [String: Any]) -> Double? {
         if let v = bucket["remainingFraction"] as? Double { return v }
