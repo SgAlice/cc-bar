@@ -57,7 +57,7 @@
 
 ## ⚡ Service Support Matrix
 
-cc-bar presents two types of data: **Subscription Quotas** queried from official APIs for remaining percentages and reset times; **Local Usage** parsed from local session logs or remote telemetry, never uploading code, project data, or conversation content.
+cc-bar presents two types of data: **Subscription Quotas** queried from official APIs or official CLIs for remaining percentages and reset times; **Local Usage** parsed from local session logs or remote telemetry, never uploading code, project data, or conversation content.
 
 | Service / Tool | Quota Monitoring | Alert Notifications | Local Usage / Cost Analytics | Multi-Account | Credential Source |
 | :--- | :--- | :---: | :--- | :---: | :--- |
@@ -123,13 +123,17 @@ Upgrading to a version with the in-app updater for the first time requires manua
 
 Usage logs are parsed and stored locally. Quotas, Cursor remote metering, service status, pricing catalogs, and pricing rules are fetched through their respective network APIs. The app does not upload local session logs or project data.
 
+### Official Terms and Data Access Boundaries
+
+cc-bar follows each service's Terms of Service (ToS) and Acceptable Use Policy (AUP) when querying quotas, usage, subscription, and pricing data. It only uses documented official APIs, official CLIs, local read-only credentials provided by official clients, or local data the user has authorized. It does not extract client secrets, impersonate official clients, call undocumented internal endpoints, or bypass rate limits. Fields not exposed by official interfaces are not displayed—for example, Antigravity's plan name is not backfilled by calling Google's internal APIs directly.
+
 ### Credential Reading & Refresh Policy
 
 | Service / Tool | Credential Path | Access Mode | Behavior & Security Guarantees |
 | :--- | :--- | :---: | :--- |
 | **Codex** | `~/.codex/auth.json`<br>Imported accounts: CCBar's own Keychain items | Read / Write | Automatically renews tokens via `refresh_token` near expiry and writes new tokens back to where they came from. Re-reads the file before renewing to prevent race conditions with the `codex` CLI. |
 | **Claude Code** | `~/.claude/.credentials.json`<br>or macOS Keychain | **Strictly Read-Only** | **Never refreshes or writes credentials**. Anthropic refresh tokens are single-use; third-party rotation invalidates CLI sessions. Preserves the last snapshot and prompts you to renew your sign-in when it expires. Claude requests require a proxy configured in Settings → Data & Refresh. |
-| **Antigravity** | System Keychain `gemini / antigravity` (preferred)<br>Legacy jetski / CLI token / oauth_creds files | **Strictly Read-Only** | **Never extracts secrets, refreshes OAuth tokens, or calls Google directly**. Queries quotas via official `agy -p "/usage" --output-format json` at low frequency; without `agy`, only local conversation usage is tracked. |
+| **Antigravity** | System Keychain `gemini / antigravity-unified` (preferred; falls back to `antigravity`)<br>Legacy jetski / CLI token / oauth_creds files | **Strictly Read-Only** | **Never extracts secrets, refreshes OAuth tokens, or calls Google directly**. Queries quotas via official `agy -p "/usage" --output-format json` at low frequency, running `agy` in a system sandbox so it can never open a browser sign-in page; without `agy`, only local conversation usage is tracked. |
 | **Cursor** | `~/Library/Application Support/Cursor`<br>`/User/globalStorage/state.vscdb` | **Strictly Read-Only** | Reads only `cursorAuth/accessToken` to construct session cookies for usage queries. Never touches refresh tokens/OAuth and never writes back to SQLite or Keychain. |
 | **Command Code** | 5-level local sources or macOS Keychain | Read / Keychain | Read-only auto-detection in order: `~/.commandcode/auth.json` → `~/.pi/agent/auth.json` → `~/.local/share/opencode/auth.json` → environment variables → Keychain. Settings can also switch to a manual API key stored in the macOS Keychain. |
 | **OpenCode Go** | OpenCode / Pi `auth.json` or macOS Keychain | Read / Keychain | Read-only auto-detection in order: OpenCode `auth.json` → `~/.pi/agent/auth.json` → `OPENCODE_API_KEY` → Keychain, using the `opencode-go` API key. Settings can also switch to a manual API key stored in the macOS Keychain. |

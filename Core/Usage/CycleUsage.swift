@@ -137,25 +137,103 @@ nonisolated enum CycleForecastConfidence: Sendable, Equatable {
     case reliable
 }
 
+/// 周期内按归一化模型归并的占比口径：优先按费用，总费用为 0 时回退 Tokens。
+nonisolated enum CycleModelShareBasis: Sendable, Equatable {
+    case cost
+    case tokens
+}
+
+/// 单个归一化模型在周期或当前额度段内的用量与占比。
+nonisolated struct CycleModelShare: Sendable, Equatable, Identifiable {
+    var model: String
+    var totals: UsageTotals
+    /// 占比，0...1。
+    var share: Double
+
+    var id: String { model }
+}
+
 nonisolated struct CycleUsageSummary: Sendable, Equatable, Identifiable {
     var cycle: QuotaCycleRecord
     var totals: UsageTotals
     var currentAllowanceTotals: UsageTotals
     var quality: CycleUsageQuality
+    /// 整个周期内按归一化模型归并的用量与占比（按占比降序）。
+    var modelShares: [CycleModelShare]
+    /// 当前额度段内按归一化模型归并的用量与占比（按占比降序，与 `currentAllowanceTotals` 对应）。
+    var currentAllowanceModelShares: [CycleModelShare]
 
     init(
         cycle: QuotaCycleRecord,
         totals: UsageTotals,
         currentAllowanceTotals: UsageTotals = .zero,
-        quality: CycleUsageQuality
+        quality: CycleUsageQuality,
+        modelShares: [CycleModelShare] = [],
+        currentAllowanceModelShares: [CycleModelShare] = []
     ) {
         self.cycle = cycle
         self.totals = totals
         self.currentAllowanceTotals = currentAllowanceTotals
         self.quality = quality
+        self.modelShares = modelShares
+        self.currentAllowanceModelShares = currentAllowanceModelShares
     }
 
     var id: String { cycle.id }
+
+    /// 当前额度段模型占比的计算口径：有费用依据时按费用，否则按 Tokens。
+    var currentAllowanceModelShareBasis: CycleModelShareBasis {
+        currentAllowanceTotals.costUSD > 0 ? .cost : .tokens
+    }
+
+    /// 整周期模型占比的计算口径：有费用依据时按费用，否则按 Tokens。
+    var modelShareBasis: CycleModelShareBasis {
+        totals.costUSD > 0 ? .cost : .tokens
+    }
+
+    /// 按归一化模型表生成占比列表：优先按费用占比，总费用为 0 时回退 Tokens。
+    nonisolated static func buildModelShares(from byModel: [String: UsageTotals]) -> [CycleModelShare] {
+        let nonEmpty = byModel.filter { $0.value.totalTokens > 0 || $0.value.costUSD > 0 }
+        guard !nonEmpty.isEmpty else { return [] }
+        let totalCost = nonEmpty.values.reduce(Decimal(0)) { $0 + $1.costUSD }
+        if totalCost > 0 {
+            return nonEmpty
+                .map { model, totals in
+                    let ratio = NSDecimalNumber(decimal: totals.costUSD / totalCost).doubleValue
+                    return CycleModelShare(
+                        model: model,
+                        totals: totals,
+                        share: min(1, max(0, ratio.isFinite ? ratio : 0))
+                    )
+                }
+                .sorted { lhs, rhs in
+                    if lhs.totals.costUSD != rhs.totals.costUSD {
+                        return lhs.totals.costUSD > rhs.totals.costUSD
+                    }
+                    if lhs.totals.totalTokens != rhs.totals.totalTokens {
+                        return lhs.totals.totalTokens > rhs.totals.totalTokens
+                    }
+                    return lhs.model < rhs.model
+                }
+        }
+        let totalTokens = nonEmpty.values.reduce(0) { $0 + $1.totalTokens }
+        guard totalTokens > 0 else { return [] }
+        return nonEmpty
+            .map { model, totals in
+                let ratio = Double(totals.totalTokens) / Double(totalTokens)
+                return CycleModelShare(
+                    model: model,
+                    totals: totals,
+                    share: min(1, max(0, ratio.isFinite ? ratio : 0))
+                )
+            }
+            .sorted { lhs, rhs in
+                if lhs.totals.totalTokens != rhs.totals.totalTokens {
+                    return lhs.totals.totalTokens > rhs.totals.totalTokens
+                }
+                return lhs.model < rhs.model
+            }
+    }
 
     var hasLocalUsage: Bool {
         totals.requestCount > 0
@@ -290,30 +368,39 @@ final class CycleUsageAggregator {
     }
 
     /// 同 `cycleApp(for:)`，供只有 (app, model) 的日桶复用（弹出面板的订阅花费）。
-    nonisolated static func cycleApp(app: UsageApp, model: String) -> UsageApp? {
+    nonisolated static func cycleApp(
+        app: UsageApp,
+        model: String,
+        includesAntigravityCarbon: Bool = true
+    ) -> UsageApp? {
         switch app {
         case .codex, .claude:
             return app
         case .pi, .dsh:
             if model.lowercased().hasPrefix("openai-codex/") { return .codex }
-            return isAntigravitySubscriptionModel(model) ? .antigravity : nil
+            return isAntigravitySubscriptionModel(model, includesCarbon: includesAntigravityCarbon) ? .antigravity : nil
         case .opencode:
             if model.lowercased().hasPrefix("openai/") { return .codex }
-            return isAntigravitySubscriptionModel(model) ? .antigravity : nil
+            return isAntigravitySubscriptionModel(model, includesCarbon: includesAntigravityCarbon) ? .antigravity : nil
         case .antigravity:
-            return countsTowardAntigravityGeminiPool(model: model) ? .antigravity : nil
+            return countsTowardAntigravityGeminiPool(model: model, includesCarbon: includesAntigravityCarbon)
+                ? .antigravity
+                : nil
         case .cursor:
             return nil
         }
     }
 
     /// 其他 Agent 日志里带 Antigravity 路由段、且去除路由前缀后属于 Gemini 共享池的模型。
-    nonisolated static func isAntigravitySubscriptionModel(_ model: String) -> Bool {
+    nonisolated static func isAntigravitySubscriptionModel(
+        _ model: String,
+        includesCarbon: Bool = true
+    ) -> Bool {
         let identity = ModelIdentity.parse(model)
         guard !identity.route.isEmpty,
               identity.route.contains(where: { antigravityRouteSegments.contains($0) })
         else { return false }
-        return countsTowardAntigravityGeminiPool(model: identity.name)
+        return countsTowardAntigravityGeminiPool(model: identity.name, includesCarbon: includesCarbon)
     }
 
     /// 经 Magpie 的 agy 插件转发的用量：插件对话库（`AntigravityBridgeUsage`）已覆盖时不再计日志里的这一份。
@@ -322,21 +409,29 @@ final class CycleUsageAggregator {
         return route.first?.hasPrefix("magpie") == true && route.contains("agy-cli")
     }
 
-    /// Antigravity 周期只接入 Gemini 共享池（5H / WK）：Argon / Carbon 有独立周额度池，
-    /// Claude / GPT 走另一组额度，未识别模型（`unknown`）无法判断归属，都不计入。
-    nonisolated static func countsTowardAntigravityGeminiPool(model: String) -> Bool {
+    /// Antigravity 周期只接入 Gemini 共享池（5H / WK）：Argon 有独立周额度池，
+    /// Claude / GPT 走另一组额度，未识别模型（`unknown`）无法判断归属，都不计入；
+    /// `gemini-4-carbon` 统一入桶，`includesCarbon` 为 false（该周期 / 快照存在独立 Carbon 池）时在展示层排除。
+    nonisolated static func countsTowardAntigravityGeminiPool(
+        model: String,
+        includesCarbon: Bool = true
+    ) -> Bool {
         let name = model.lowercased()
-        return name.hasPrefix("gemini-")
-            && name != "gemini-4-argon"
-            && name != "gemini-4-carbon"
+        guard name.hasPrefix("gemini-"), name != "gemini-4-argon" else { return false }
+        if !includesCarbon, name == "gemini-4-carbon" { return false }
+        return true
     }
 
-    /// Codex / Claude 自己日志里的请求是否计入订阅消耗，按模型名近似判断。
+    /// Codex / Claude / Antigravity 日志里的请求是否计入订阅消耗，按模型名近似判断。
     /// Claude 只认 `claude-*`；Codex 只认 OpenAI 自家模型（可带 `openai/`、`openai-codex/` 前缀），
     /// 其他渠道前缀（如 `commandcode/...`）和其他厂商模型不算。第三方渠道转发的同名模型、
     /// API Key 调用在日志里分不出来，仍算订阅。其他 Agent 的归属由 `cycleApp` 决定，这里一律放行。
     /// 只在展示层使用：周期桶与日桶仍保存全部用量，规则调整无需重建。
-    nonisolated static func isSubscriptionUsage(app: UsageApp, model: String) -> Bool {
+    nonisolated static func isSubscriptionUsage(
+        app: UsageApp,
+        model: String,
+        includesAntigravityCarbon: Bool = true
+    ) -> Bool {
         let name = model.lowercased()
         switch app {
         case .claude:
@@ -348,7 +443,7 @@ final class CycleUsageAggregator {
             guard !bare.contains("/") else { return false }
             return ["gpt-", "codex-", "chatgpt-", "o1", "o3", "o4"].contains { bare.hasPrefix($0) }
         case .antigravity:
-            return countsTowardAntigravityGeminiPool(model: model)
+            return countsTowardAntigravityGeminiPool(model: model, includesCarbon: includesAntigravityCarbon)
         case .pi, .opencode, .dsh, .cursor:
             return true
         }
@@ -475,6 +570,7 @@ final class CycleUsageAggregator {
     /// - Parameter otherAgentSourcesByApp: 按目标服务（`.codex` / `.antigravity`）指定额外计入周期的来源；未指定时只计服务自己的日志。
     /// - Parameter bridgeBuckets: agy 插件对话库归入 Antigravity 周期的用量，始终计入。
     /// - Parameter bridgeCoverageStart: 对话库最早用量时间；之后结束的周期不再计日志里经 Magpie 转发的 agy 用量。
+    /// - Parameter antigravityHasIndependentCarbonQuota: 旧周期未记录独立池状态时，按当前账号快照回退判定 Carbon 是否独立。
     func summaries(
         cycles: [QuotaCycleRecord],
         kind: QuotaLimitKind,
@@ -482,6 +578,7 @@ final class CycleUsageAggregator {
         otherAgentSourcesByApp: [UsageApp: Set<UsageApp>],
         bridgeBuckets: [CycleUsageBucket] = [],
         bridgeCoverageStart: Date? = nil,
+        antigravityHasIndependentCarbonQuota: Bool = false,
         now: Date = Date()
     ) -> [CycleUsageSummary] {
         let grouped = Dictionary(grouping: Array(buckets.values) + bridgeBuckets, by: \.cycleID)
@@ -491,18 +588,29 @@ final class CycleUsageAggregator {
             .map { cycle in
                 var totals = UsageTotals.zero
                 var currentAllowanceTotals = UsageTotals.zero
+                var cycleByModel: [String: UsageTotals] = [:]
+                var currentAllowanceByModel: [String: UsageTotals] = [:]
                 var quality: CycleUsageQuality = cycle.boundaryQuality == .observed ? .exact : .estimated
                 let allowedExternal = otherAgentSourcesByApp[cycle.app] ?? []
                 let excludesBridged = cycle.app == .antigravity
                     && (bridgeCoverageStart.map { $0 < cycle.endAt } ?? false)
+                let antigravityIncludesCarbon = !(cycle.hasIndependentCarbonQuota ?? antigravityHasIndependentCarbonQuota)
                 for bucket in grouped[cycle.id] ?? []
                     where (bucket.app == cycle.app || allowedExternal.contains(bucket.app))
-                        && Self.isSubscriptionUsage(app: bucket.app, model: bucket.model)
+                        && Self.includesBucket(
+                            bucket,
+                            in: cycle,
+                            antigravityIncludesCarbon: antigravityIncludesCarbon
+                        )
                         && !(excludesBridged && bucket.app != .antigravity
                             && Self.isBridgedAntigravityModel(bucket.model)) {
-                    totals.add(bucket.usageTotals)
+                    let bucketTotals = bucket.usageTotals
+                    let normalizedModel = ModelIdentity.parse(bucket.model).model
+                    totals.add(bucketTotals)
+                    cycleByModel[normalizedModel, default: .zero].add(bucketTotals)
                     if bucket.allowanceSegmentID == cycle.latestAllowanceSegment?.id {
-                        currentAllowanceTotals.add(bucket.usageTotals)
+                        currentAllowanceTotals.add(bucketTotals)
+                        currentAllowanceByModel[normalizedModel, default: .zero].add(bucketTotals)
                     }
                     quality = .worst(quality, bucket.quality)
                 }
@@ -525,7 +633,9 @@ final class CycleUsageAggregator {
                     cycle: cycle,
                     totals: totals,
                     currentAllowanceTotals: currentAllowanceTotals,
-                    quality: quality
+                    quality: quality,
+                    modelShares: CycleUsageSummary.buildModelShares(from: cycleByModel),
+                    currentAllowanceModelShares: CycleUsageSummary.buildModelShares(from: currentAllowanceByModel)
                 )
             }
             .sorted { $0.cycle.endAt > $1.cycle.endAt }
@@ -662,6 +772,22 @@ final class CycleUsageAggregator {
             result[bucket.conversationKey, default: .zero].add(bucket.usageTotals)
         }
         return result
+    }
+
+    nonisolated private static func includesBucket(
+        _ bucket: CycleUsageBucket,
+        in cycle: QuotaCycleRecord,
+        antigravityIncludesCarbon: Bool
+    ) -> Bool {
+        guard isSubscriptionUsage(
+            app: bucket.app,
+            model: bucket.model,
+            includesAntigravityCarbon: antigravityIncludesCarbon
+        ) else { return false }
+        if cycle.app == .antigravity, bucket.app != .antigravity, !antigravityIncludesCarbon {
+            return ModelIdentity.parse(bucket.model).name != "gemini-4-carbon"
+        }
+        return true
     }
 }
 

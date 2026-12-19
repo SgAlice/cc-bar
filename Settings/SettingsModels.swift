@@ -145,8 +145,8 @@ enum SettingsSearchCatalog {
             englishTitle: "Agents & Accounts",
             chineseTitle: "Agent 开关与排序",
             englishSummary: "Codex, Claude Code, Antigravity, Cursor, Command Code, OpenCode Go, Pi, OpenCode, DSH",
-            chineseSummary: "管理 Codex、Claude、Antigravity、Cursor、Pi 等 Agent 开关与拖动排序",
-            keywords: ["agent", "agents", "codex", "claude", "antigravity", "cursor", "command code", "opencode", "pi", "dsh", "account", "账号", "排序", "凭据", "auth"]
+            chineseSummary: "管理 Codex、Claude、Antigravity、Cursor、Pi 等 Agent 的开关、展示位置（含额度页、统计页）、提醒与排序",
+            keywords: ["agent", "agents", "codex", "claude", "antigravity", "cursor", "command code", "opencode", "pi", "dsh", "account", "账号", "排序", "凭据", "auth", "quota", "usage", "alerts", "额度", "额度页", "用量", "扫描", "提醒"]
         ),
         SettingsSearchItem(
             id: "services.imported",
@@ -331,6 +331,8 @@ enum SettingsSearchCatalog {
 enum SettingsLayout {
     /// 内容栏最大宽度，居中展示，留出呼吸空间并容纳分段控件与可见性按钮。
     static let contentMaxWidth: CGFloat = 720
+    /// 「服务与账号」是多列表格，窗口拉宽时跟着放宽，名称列能显示更完整的账号与套餐。
+    static let servicesContentMaxWidth: CGFloat = 960
     /// 卡片内行与卡片外分组标题共用的水平边距，保证标题与正文左沿对齐。
     static let cardHorizontalPadding: CGFloat = 18
     /// 各子页面模块卡片之间的纵向间距。
@@ -354,15 +356,18 @@ enum ServiceRowMetrics {
     static let tileGap: CGFloat = 12
     /// 名称文字起点：内边距 + 手柄列 + 手柄间距 + tile + tile 间距。分隔线从这里开始。
     static let textLeading: CGFloat = leadingPadding + handleWidth + handleGap + tileSize + tileGap
-    /// 菜单栏 / 弹出面板 / 悬浮窗单按钮固定宽度与间距，展示位容器总宽精确等于 `destinationsWidth`。
-    static let destinationItemWidth: CGFloat = 64
+    /// 菜单栏 / 弹出面板 / 悬浮窗 / 额度页 / 统计页单按钮固定宽度与间距，展示位容器总宽精确等于 `destinationsWidth`。
+    static let destinationItemWidth: CGFloat = 58
     static let destinationItemGap: CGFloat = 6
-    static let destinationCount: Int = 3
+    static let destinationCount: Int = 5
     static let destinationsWidth: CGFloat =
         destinationItemWidth * CGFloat(destinationCount)
         + destinationItemGap * CGFloat(destinationCount - 1)
+    /// 按服务的低额度提醒铃铛列。
+    static let alert: CGFloat = 32
     static let info: CGFloat = 28
-    static let toggle: CGFloat = 38
+    /// 启用开关列。macOS 26 起小号 Switch 实宽约 45pt，列宽要能容纳整个开关。
+    static let toggle: CGFloat = 52
 }
 
 // MARK: - Bilingual display names for existing enums

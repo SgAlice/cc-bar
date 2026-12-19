@@ -260,6 +260,136 @@ final class QuotaParsingTests: XCTestCase {
         XCTAssertEqual(Set(payload.lastSamples.values.map(\.limitID)), ["gemini-5h", "gemini-weekly"])
     }
 
+    func testAntigravityDisabledClaude5HShownAsWeeklyCapOnlyWhenWeeklyExhausted() throws {
+        let now = Date(timeIntervalSince1970: 1_792_389_600)
+        // 实测 `agy usage --json`：3p-weekly 归零时，3p-5h 会带上 disabled=true、remaining_fraction=1、reset_time=null。
+        let cliGroupsExhausted: [[String: Any]] = [
+            [
+                "name": "Gemini Models",
+                "buckets": [
+                    ["id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.89, "reset_time": "2026-12-20T07:16:34Z"],
+                    ["id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.96, "reset_time": "2026-12-14T12:23:48Z"],
+                ],
+            ],
+            [
+                "name": "Claude and GPT models",
+                "buckets": [
+                    ["id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0, "reset_time": "2026-12-18T13:24:44Z"],
+                    ["id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "disabled": true, "remaining_fraction": 1, "reset_time": NSNull()],
+                ],
+            ],
+        ]
+        let cliRoot: [String: Any] = [
+            "status": "SUCCESS",
+            "command": ["name": "usage", "data": ["groups": cliGroupsExhausted]],
+        ]
+        let snapshot = try XCTUnwrap(AntigravityQuotaClient.parseCLI(root: cliRoot, fetchedAt: now))
+        XCTAssertEqual(snapshot.allLimits.map(\.id), ["gemini-5h", "gemini-weekly", "claude-5h", "claude-weekly"])
+        let claude5h = try XCTUnwrap(snapshot.allLimits.first { $0.id == "claude-5h" })
+        XCTAssertEqual(claude5h.kind, .fiveHour)
+        XCTAssertEqual(claude5h.displayName, "Claude 5H")
+        XCTAssertEqual(claude5h.window.remainingPercent, 0, accuracy: 0.001)
+        XCTAssertEqual(claude5h.window.usedPercent, 100, accuracy: 0.001)
+        XCTAssertNil(claude5h.window.resetsAt)
+        XCTAssertEqual(claude5h.window.windowSeconds, 5 * 3600)
+        XCTAssertEqual(claude5h.window.isCappedByWeeklyLimit, true)
+
+        // 桶顺序倒转（5h disabled 出现在 weekly 之前）也必须一致，并且保留旧快照时不能把过期前的 5h 重置时间带回来。
+        let reversedGroups: [[String: Any]] = [
+            [
+                "displayName": "Claude and GPT models",
+                "buckets": [
+                    ["bucketId": "3p-5h", "displayName": "Five Hour Limit Remaining", "window": "5h", "disabled": true, "remainingFraction": 1],
+                    ["bucketId": "3p-weekly", "displayName": "Weekly Limit Remaining", "window": "weekly", "remainingFraction": 0, "resetTime": "2026-12-18T13:24:44Z"],
+                ],
+            ],
+        ]
+        let claudeOnly = AntigravityQuotaClient.parse(root: ["groups": reversedGroups], fetchedAt: now).snapshot
+        XCTAssertEqual(claudeOnly.primaryLimit?.id, "claude-5h")
+        XCTAssertEqual(claudeOnly.primaryWindow?.isCappedByWeeklyLimit, true)
+        let previousActive = QuotaSnapshot(
+            app: .antigravity,
+            primaryLimit: QuotaLimit(
+                id: "claude-5h",
+                kind: .fiveHour,
+                displayName: "Claude 5H",
+                window: QuotaWindow(usedPercent: 35, resetsAt: now.addingTimeInterval(2 * 3600), windowSeconds: 5 * 3600)
+            ),
+            secondaryLimit: claudeOnly.secondaryLimit,
+            planType: nil,
+            fetchedAt: now.addingTimeInterval(-60)
+        )
+        let preserved = claudeOnly.preservingFutureResetDates(from: previousActive, now: now)
+        XCTAssertNil(preserved.primaryWindow?.resetsAt, "受周限停用的 5H 窗口不能继承上一个周期的重置时间")
+
+        // Claude 作为主条进入历史记录时，受周限停用的 5H 不能记成 100->0 消耗。
+        let history = QuotaHistoryStore.record(
+            payload: QuotaHistoryPayload(dayStart: QuotaHistoryStore.todayStart(now: now)),
+            accountKey: "antigravity:test",
+            app: .antigravity,
+            kind: .antigravityPrimary,
+            snapshot: claudeOnly,
+            sampledAt: now
+        )
+        XCTAssertNil(history.lastSamples[QuotaHistoryStore.seriesKey(accountKey: "antigravity:test", limitKind: .fiveHour)])
+        XCTAssertEqual(history.lastSamples[QuotaHistoryStore.seriesKey(accountKey: "antigravity:test", limitKind: .weekly)]?.remainingPercent, 0)
+
+        // Codable 兼容往返与缺省旧缓存。
+        let encoded = try JSONEncoder().encode(snapshot)
+        let decoded = try JSONDecoder().decode(QuotaSnapshot.self, from: encoded)
+        XCTAssertEqual(decoded.allLimits.first { $0.id == "claude-5h" }?.window.isCappedByWeeklyLimit, true)
+
+        // 周额度仍有余量（或 Gemini 周耗尽仅带 disabled Argon）时，disabled 桶保持隐藏。
+        let stillHasWeekly: [[String: Any]] = [
+            cliGroupsExhausted[0],
+            [
+                "name": "Claude and GPT models",
+                "buckets": [
+                    ["id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.4, "reset_time": "2026-12-18T13:24:44Z"],
+                    ["id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "disabled": true, "remaining_fraction": 1],
+                ],
+            ],
+        ]
+        let unexhausted = try XCTUnwrap(AntigravityQuotaClient.parseCLI(
+            root: ["status": "SUCCESS", "command": ["name": "usage", "data": ["groups": stillHasWeekly]]],
+            fetchedAt: now
+        ))
+        XCTAssertEqual(unexhausted.allLimits.map(\.id), ["gemini-5h", "gemini-weekly", "claude-weekly"])
+
+        // Gemini 对称场景 + 禁用的 Argon 依然跳过。
+        let geminiExhausted: [[String: Any]] = [
+            [
+                "displayName": "Gemini Models",
+                "buckets": [
+                    ["bucketId": "gemini-weekly", "displayName": "Weekly Limit Remaining", "window": "weekly", "remainingFraction": 0, "resetTime": "2026-12-20T07:16:34Z"],
+                    ["bucketId": "gemini-5h", "displayName": "Five Hour Limit Remaining", "window": "5h", "disabled": true, "remainingFraction": 1],
+                ],
+            ],
+            [
+                "displayName": "Gemini 4 Argon",
+                "buckets": [
+                    ["bucketId": "gemini-argon-wtu-weekly", "displayName": "Gemini 4 Argon Weekly Limit", "window": "weekly", "disabled": true, "remainingFraction": 0.5],
+                ],
+            ],
+        ]
+        let geminiSnap = AntigravityQuotaClient.parse(root: ["groups": geminiExhausted], fetchedAt: now).snapshot
+        XCTAssertEqual(geminiSnap.allLimits.map(\.id), ["gemini-5h", "gemini-weekly"])
+        XCTAssertEqual(geminiSnap.primaryWindow?.isCappedByWeeklyLimit, true)
+
+        // 非 5h 的 disabled 桶（如日限桶）即使周限耗尽也必须跳过，不能误判为 5h 受周限停用。
+        let nonFiveHourDisabled: [[String: Any]] = [
+            [
+                "displayName": "Claude and GPT models",
+                "buckets": [
+                    ["bucketId": "3p-weekly", "displayName": "Weekly Limit Remaining", "window": "weekly", "remainingFraction": 0, "resetTime": "2026-12-18T13:24:44Z"],
+                    ["bucketId": "3p-daily", "displayName": "Daily Limit Remaining", "window": "daily", "disabled": true, "remainingFraction": 1],
+                ],
+            ],
+        ]
+        let nonFiveHourSnap = AntigravityQuotaClient.parse(root: ["groups": nonFiveHourDisabled], fetchedAt: now).snapshot
+        XCTAssertEqual(nonFiveHourSnap.allLimits.map(\.id), ["claude-weekly"])
+    }
+
     func testWeeklyToFiveHourRatioOffsetsInWindowRecoveriesWithoutCrossWindowOffset() {
         let base = Date(timeIntervalSince1970: 1_792_389_600)
         let accountKey = "antigravity:primary:test"
@@ -579,6 +709,7 @@ final class QuotaParsingTests: XCTestCase {
                 isActive: nil
             ),
             secondaryLimit: fresh.secondaryLimit,
+            planType: nil,
             fetchedAt: fetchedAt.addingTimeInterval(-300)
         )
         XCTAssertNil(fresh.preservingFutureResetDates(from: legacyCached, now: fetchedAt).primaryWindow?.resetsAt)
@@ -2984,7 +3115,14 @@ final class QuotaParsingTests: XCTestCase {
         XCTAssertEqual(CycleUsageAggregator.cycleApp(app: .dsh, model: "agy/gemini-4-neon"), .antigravity)
         XCTAssertEqual(CycleUsageAggregator.cycleApp(app: .pi, model: "google-antigravity/gemini-4-hydrogen"), .antigravity)
         XCTAssertNil(CycleUsageAggregator.cycleApp(app: .pi, model: "antigravity/gemini-4-argon"))
-        XCTAssertNil(CycleUsageAggregator.cycleApp(app: .pi, model: "magpie/agy-cli/gemini-4-carbon"))
+        XCTAssertEqual(CycleUsageAggregator.cycleApp(app: .pi, model: "magpie/agy-cli/gemini-4-carbon"), .antigravity)
+        XCTAssertNil(
+            CycleUsageAggregator.cycleApp(
+                app: .pi,
+                model: "magpie/agy-cli/gemini-4-carbon",
+                includesAntigravityCarbon: false
+            )
+        )
         XCTAssertNil(CycleUsageAggregator.cycleApp(app: .pi, model: "antigravity/claude-sonnet-5"))
         XCTAssertNil(CycleUsageAggregator.cycleApp(app: .pi, model: "google/gemini-4-hydrogen"))
 
@@ -3063,6 +3201,185 @@ final class QuotaParsingTests: XCTestCase {
         XCTAssertTrue(CycleUsageAggregator.isBridgedAntigravityModel("magpie-anthropic/agy-cli/gemini-4-hydrogen"))
         XCTAssertFalse(CycleUsageAggregator.isBridgedAntigravityModel("antigravity/gemini-4-hydrogen"))
         XCTAssertFalse(CycleUsageAggregator.isSubscriptionUsage(app: .antigravity, model: "claude-sonnet-5-5"))
+        XCTAssertTrue(CycleUsageAggregator.isSubscriptionUsage(app: .antigravity, model: "gemini-4-carbon"))
+        XCTAssertFalse(
+            CycleUsageAggregator.isSubscriptionUsage(
+                app: .antigravity,
+                model: "gemini-4-carbon",
+                includesAntigravityCarbon: false
+            )
+        )
+    }
+
+    @MainActor
+    func testAntigravityCarbonIncludedOnlyWhenNoIndependentCarbonQuota() {
+        let sharedSnapshot = AntigravityQuotaClient.parse(root: ["groups": antigravitySummaryGroups()]).snapshot
+        XCTAssertFalse(sharedSnapshot.hasIndependentAntigravityCarbonQuota)
+
+        let independentGroups = antigravityGroupsWithArgon() + [[
+            "displayName": "Gemini 4 Carbon",
+            "buckets": [[
+                "bucketId": "gemini-carbon-wtu-weekly",
+                "displayName": "Gemini 4 Carbon Weekly Limit",
+                "window": "weekly",
+                "remainingFraction": 0.5,
+                "resetTime": "2026-11-26T03:40:17Z",
+            ]],
+        ]]
+        let independentSnapshot = AntigravityQuotaClient.parse(root: ["groups": independentGroups]).snapshot
+        XCTAssertTrue(independentSnapshot.hasIndependentAntigravityCarbonQuota)
+
+        // AntigravitySummaryGroups 的 gemini-weekly resetTime 为 2026-10-25T15:40:17Z，remaining=0.8439504（已用 > 0）。
+        let sampledAt = Date(timeIntervalSince1970: 1_792_800_000) // 2026-10-24 左右
+        var cyclePayload = QuotaCycleStore.record(
+            payload: QuotaCyclePayload(trackingStartedAt: sampledAt.addingTimeInterval(-3600)),
+            accountKey: "antigravity:primary:user@example.com",
+            app: .antigravity,
+            snapshot: sharedSnapshot,
+            source: .antigravityCLI,
+            sampledAt: sampledAt
+        )
+        let sharedWeekly = cyclePayload.records.first { $0.limitID == "gemini-weekly" }
+        XCTAssertEqual(sharedWeekly?.hasIndependentCarbonQuota, false)
+
+        cyclePayload = QuotaCycleStore.record(
+            payload: cyclePayload,
+            accountKey: "antigravity:primary:user@example.com",
+            app: .antigravity,
+            snapshot: independentSnapshot,
+            source: .antigravityCLI,
+            sampledAt: sampledAt.addingTimeInterval(300)
+        )
+        let updatedWeekly = cyclePayload.records.first { $0.limitID == "gemini-weekly" }
+        XCTAssertEqual(updatedWeekly?.hasIndependentCarbonQuota, true)
+
+        let start = Date(timeIntervalSince1970: 400_000)
+        let end = start.addingTimeInterval(7 * 24 * 3600)
+        var sharedCycle = cycleRecord(
+            id: "agy-shared", accountKey: "antigravity:primary:user@example.com", app: .antigravity,
+            start: start, end: end
+        )
+        sharedCycle.hasIndependentCarbonQuota = false
+
+        var independentCycle = cycleRecord(
+            id: "agy-independent", accountKey: "antigravity:primary:user@example.com", app: .antigravity,
+            start: start.addingTimeInterval(10 * 24 * 3600),
+            end: end.addingTimeInterval(10 * 24 * 3600)
+        )
+        independentCycle.hasIndependentCarbonQuota = true
+
+        var legacyCycle = cycleRecord(
+            id: "agy-legacy", accountKey: "antigravity:primary:user@example.com", app: .antigravity,
+            start: start.addingTimeInterval(20 * 24 * 3600),
+            end: end.addingTimeInterval(20 * 24 * 3600)
+        )
+        legacyCycle.hasIndependentCarbonQuota = nil
+
+        let segments = [
+            QuotaCycleAccountSegment(
+                id: "seg", accountKey: "antigravity:primary:user@example.com",
+                app: .antigravity, startAt: start, endAt: nil
+            ),
+        ]
+        func makeEntry(_ app: UsageApp, _ key: String, _ model: String, at ts: Date, input: Int) -> UsageEntry {
+            UsageEntry(
+                app: app,
+                conversationKey: key,
+                model: model,
+                speed: .standard,
+                day: UsageDay.startOfDay(for: ts),
+                timestamp: ts,
+                inputTokens: input,
+                outputTokens: 0,
+                cacheReadTokens: 0,
+                cacheCreationTokens: 0,
+                costUSD: Decimal(input) / 1000,
+                costBreakdown: nil
+            )
+        }
+
+        let entries = [
+            makeEntry(.antigravity, "agy:s1", "gemini-4-neon", at: start.addingTimeInterval(600), input: 100),
+            makeEntry(.antigravity, "agy:s2", "gemini-4-carbon", at: start.addingTimeInterval(700), input: 200),
+            makeEntry(.pi, "pi:s1", "antigravity/gemini-4-carbon", at: start.addingTimeInterval(800), input: 50),
+            makeEntry(.antigravity, "agy:i1", "gemini-4-neon", at: independentCycle.startAt.addingTimeInterval(600), input: 100),
+            makeEntry(.antigravity, "agy:i2", "gemini-4-carbon", at: independentCycle.startAt.addingTimeInterval(700), input: 200),
+            makeEntry(.pi, "pi:i1", "antigravity/gemini-4-carbon", at: independentCycle.startAt.addingTimeInterval(800), input: 50),
+            makeEntry(.antigravity, "agy:l1", "gemini-4-neon", at: legacyCycle.startAt.addingTimeInterval(600), input: 100),
+            makeEntry(.antigravity, "agy:l2", "gemini-4-carbon", at: legacyCycle.startAt.addingTimeInterval(700), input: 200),
+        ]
+
+        let aggregator = CycleUsageAggregator()
+        aggregator.ingest(
+            entries: entries,
+            cycles: [sharedCycle, independentCycle, legacyCycle],
+            accountSegments: segments
+        )
+        let bridge = CycleUsageAggregator()
+        bridge.ingest(
+            entries: [
+                makeEntry(.antigravity, "agy:b1", "gemini-4-carbon", at: start.addingTimeInterval(900), input: 30),
+                makeEntry(.antigravity, "agy:b2", "gemini-4-carbon", at: independentCycle.startAt.addingTimeInterval(900), input: 30),
+            ],
+            cycles: [sharedCycle, independentCycle],
+            accountSegments: segments
+        )
+
+        let sharedAndIndependent = aggregator.summaries(
+            cycles: [sharedCycle, independentCycle, legacyCycle],
+            kind: .weekly,
+            app: .antigravity,
+            otherAgentSourcesByApp: [.antigravity: [.pi]],
+            bridgeBuckets: bridge.snapshot(),
+            bridgeCoverageStart: start,
+            antigravityHasIndependentCarbonQuota: false,
+            now: legacyCycle.endAt
+        )
+        let byID = Dictionary(uniqueKeysWithValues: sharedAndIndependent.map { ($0.cycle.id, $0.totals.inputTokens) })
+        XCTAssertEqual(byID["agy-shared"], 380, "共享池周期应计入 Carbon（自身 + 其他 Agent + Bridge）")
+        XCTAssertEqual(byID["agy-independent"], 100, "独立 Carbon 周期应排除 Carbon")
+        XCTAssertEqual(byID["agy-legacy"], 300, "旧周期按当前快照回退为共享时应计入 Carbon")
+
+        let legacyWithIndependentFallback = aggregator.summaries(
+            cycles: [legacyCycle],
+            kind: .weekly,
+            app: .antigravity,
+            otherAgentSourcesByApp: [:],
+            antigravityHasIndependentCarbonQuota: true,
+            now: legacyCycle.endAt
+        )
+        XCTAssertEqual(legacyWithIndependentFallback.first?.totals.inputTokens, 100)
+
+        let daily = UsageAggregator()
+        daily.ingest(entries)
+        XCTAssertEqual(
+            daily.subscriptionCost(for: .antigravity, from: UsageDay.startOfDay(for: start), to: end, antigravityIncludesCarbon: true),
+            Decimal(string: "0.3")
+        )
+        XCTAssertEqual(
+            daily.subscriptionCost(for: .antigravity, from: UsageDay.startOfDay(for: start), to: end, antigravityIncludesCarbon: false),
+            Decimal(string: "0.1")
+        )
+        XCTAssertEqual(
+            daily.otherAgentSubscriptionCost(
+                for: .antigravity,
+                sources: [.pi],
+                from: UsageDay.startOfDay(for: start),
+                to: end,
+                antigravityIncludesCarbon: true
+            ),
+            Decimal(string: "0.05")
+        )
+        XCTAssertEqual(
+            daily.otherAgentSubscriptionCost(
+                for: .antigravity,
+                sources: [.pi],
+                from: UsageDay.startOfDay(for: start),
+                to: end,
+                antigravityIncludesCarbon: false
+            ),
+            0
+        )
     }
 
     func testSubscriptionUsageMatchesOnlyOfficialModels() {
@@ -3798,6 +4115,138 @@ final class QuotaParsingTests: XCTestCase {
         XCTAssertEqual(summary.totals.totalTokens, 500)
         XCTAssertEqual(summary.currentAllowanceTotals.totalTokens, 100)
         XCTAssertEqual(summary.estimatedFullAllowanceTokens, 500)
+    }
+
+    @MainActor
+    func testCycleUsageAggregatorComputesNormalizedModelSharesAndRespectsResetSegment() throws {
+        let start = Date(timeIntervalSince1970: 10_000)
+        let resetAt = Date(timeIntervalSince1970: 11_000)
+        var cycle = cycleRecord(
+            id: "codex-model-shares",
+            accountKey: "codex:primary",
+            app: .codex,
+            start: start,
+            end: Date(timeIntervalSince1970: 12_000),
+            usedPercent: 60
+        )
+        cycle.allowanceSegments[0].endAt = resetAt
+        cycle.allowanceSegments.append(QuotaCycleAllowanceSegment(
+            id: "codex-model-shares-current",
+            startAt: resetAt,
+            endAt: nil,
+            baselineUsedPercent: 0,
+            latestUsedPercent: 25,
+            maximumUsedPercent: 25,
+            firstSampleAt: resetAt,
+            lastSampleAt: resetAt.addingTimeInterval(60),
+            startReason: .extraReset
+        ))
+        cycle.latestUsedPercent = 25
+
+        func makeEntry(
+            app: UsageApp,
+            at timestamp: Date,
+            model: String,
+            input: Int,
+            cacheRead: Int = 0,
+            cost: Decimal?
+        ) -> UsageEntry {
+            UsageEntry(
+                app: app,
+                conversationKey: "\(app.rawValue):conv",
+                model: model,
+                speed: .standard,
+                day: UsageDay.startOfDay(for: timestamp),
+                timestamp: timestamp,
+                inputTokens: input,
+                outputTokens: 0,
+                cacheReadTokens: cacheRead,
+                cacheCreationTokens: 0,
+                costUSD: cost,
+                costBreakdown: nil
+            )
+        }
+
+        let aggregator = CycleUsageAggregator()
+        aggregator.ingest(
+            entries: [
+                // 重置前：gpt-5.3-codex $40
+                makeEntry(app: .codex, at: start.addingTimeInterval(100), model: "gpt-5.3-codex", input: 100, cost: 40),
+                // 当前额度段：Codex 本机 gpt-5.4 $6 + Pi 订阅 openai-codex/gpt-5.4 $2（应归并成 gpt-5.4 共 $8）
+                makeEntry(app: .codex, at: resetAt.addingTimeInterval(100), model: "gpt-5.4", input: 100, cacheRead: 900, cost: 6),
+                makeEntry(app: .pi, at: resetAt.addingTimeInterval(120), model: "openai-codex/gpt-5.4", input: 50, cacheRead: 450, cost: 2),
+                // 当前额度段：gpt-5.3-codex $2
+                makeEntry(app: .codex, at: resetAt.addingTimeInterval(200), model: "gpt-5.3-codex", input: 500, cost: 2),
+            ],
+            cycles: [cycle],
+            accountSegments: [QuotaCycleAccountSegment(
+                id: "codex",
+                accountKey: cycle.accountKey,
+                app: .codex,
+                startAt: start,
+                endAt: nil
+            )]
+        )
+
+        let summary = try XCTUnwrap(aggregator.summaries(
+            cycles: [cycle],
+            kind: .weekly,
+            app: .codex,
+            otherAgentSources: [.pi],
+            now: cycle.endAt.addingTimeInterval(1)
+        ).first)
+
+        // 当前额度段总费用 $10：gpt-5.4 占 80%，gpt-5.3-codex 占 20%
+        XCTAssertEqual(summary.currentAllowanceModelShareBasis, .cost)
+        XCTAssertEqual(summary.currentAllowanceModelShares.map(\.model), ["gpt-5.4", "gpt-5.3-codex"])
+        XCTAssertEqual(summary.currentAllowanceModelShares[0].share, 0.8, accuracy: 0.0001)
+        XCTAssertEqual(summary.currentAllowanceModelShares[1].share, 0.2, accuracy: 0.0001)
+
+        // 整周期总费用 $50：gpt-5.3-codex $42 (84%) 在前，gpt-5.4 $8 (16%) 在后
+        XCTAssertEqual(summary.modelShareBasis, .cost)
+        XCTAssertEqual(summary.modelShares.map(\.model), ["gpt-5.3-codex", "gpt-5.4"])
+        XCTAssertEqual(summary.modelShares[0].share, 0.84, accuracy: 0.0001)
+        XCTAssertEqual(summary.modelShares[1].share, 0.16, accuracy: 0.0001)
+    }
+
+    @MainActor
+    func testCycleModelSharesFallBackToTokensWhenUnpricedAndSummarizeGroupsRest() {
+        var a = UsageTotals.zero
+        a.inputTokens = 600
+        a.hasUnpricedUsage = true
+        var b = UsageTotals.zero
+        b.inputTokens = 250
+        b.hasUnpricedUsage = true
+        var c = UsageTotals.zero
+        c.inputTokens = 100
+        c.hasUnpricedUsage = true
+        var d = UsageTotals.zero
+        d.inputTokens = 50
+        d.hasUnpricedUsage = true
+
+        let shares = CycleUsageSummary.buildModelShares(from: [
+            "model-a": a,
+            "model-b": b,
+            "model-c": c,
+            "model-d": d,
+        ])
+        XCTAssertEqual(shares.map(\.model), ["model-a", "model-b", "model-c", "model-d"])
+        XCTAssertEqual(shares[0].share, 0.6, accuracy: 0.0001)
+        XCTAssertEqual(shares[1].share, 0.25, accuracy: 0.0001)
+
+        let cardDisplay = CycleModelShareDisplay.summarize(shares, maxVisible: 2)
+        XCTAssertEqual(cardDisplay.visible.map(\.model), ["model-a", "model-b"])
+        XCTAssertEqual(cardDisplay.otherShare ?? -1, 0.15, accuracy: 0.0001)
+
+        let noRest = CycleModelShareDisplay.summarize(Array(shares.prefix(2)), maxVisible: 2)
+        XCTAssertEqual(noRest.visible.map(\.model), ["model-a", "model-b"])
+        XCTAssertNil(noRest.otherShare)
+
+        XCTAssertEqual(CycleModelShareDisplay.shortName("claude-opus-5.5", for: .claude), "opus-5.5")
+        XCTAssertEqual(CycleModelShareDisplay.shortName("Claude-Sonnet-5", for: .claude), "Sonnet-5")
+        XCTAssertEqual(CycleModelShareDisplay.shortName("claude-", for: .claude), "claude-")
+        XCTAssertEqual(CycleModelShareDisplay.shortName("gemini-4-neon", for: .antigravity), "4-neon")
+        XCTAssertEqual(CycleModelShareDisplay.shortName("gpt-5.4", for: .codex), "gpt-5.4")
     }
 
     func testCycleSummaryDistinguishesEmptyInferredHistory() {

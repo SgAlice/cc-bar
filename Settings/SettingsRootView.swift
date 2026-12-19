@@ -245,7 +245,12 @@ struct SettingsRootView: View {
                         categoryView(settings: settings)
                     }
                 }
-                .frame(maxWidth: SettingsLayout.contentMaxWidth, alignment: .topLeading)
+                .frame(
+                    maxWidth: !isSearching && selectedCategory == .services
+                        ? SettingsLayout.servicesContentMaxWidth
+                        : SettingsLayout.contentMaxWidth,
+                    alignment: .topLeading
+                )
                 .padding(.horizontal, 36)
                 .padding(.vertical, 28)
                 .frame(maxWidth: .infinity, alignment: .top)
@@ -274,6 +279,7 @@ struct SettingsRootView: View {
                 settings: settings,
                 highlightedSection: highlightedSection,
                 onOpenDisplaySettings: { jump(to: .display, section: "display-floating") },
+                onOpenAlertsSettings: { jump(to: .alerts, section: "alerts-main") },
                 onShowCodexResetCredits: { showCodexResetCreditsSheet = true },
                 onShowCommandCodeSheet: { showCommandCodeSheet = true },
                 onShowOpenCodeGoSheet: { showOpenCodeGoSheet = true }

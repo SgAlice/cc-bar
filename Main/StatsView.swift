@@ -494,6 +494,10 @@ struct StatsView: View {
         .onChange(of: SettingsStore.shared.usageServiceVisibility) { _, _ in
             reconcileServiceFilter()
         }
+        // 额度服务的总开关也决定用量是否可见。
+        .onChange(of: SettingsStore.shared.providerDisplaySettings) { _, _ in
+            reconcileServiceFilter()
+        }
         .onChange(of: SettingsStore.shared.serviceOrder) { _, _ in
             reconcileServiceFilter()
         }
@@ -634,53 +638,99 @@ struct StatsView: View {
 
     // MARK: Quota
 
-    /// 额度页随侧栏服务筛选：全部 → 按 Provider 自定义顺序的 Codex / Claude / Antigravity；
+    /// 额度页随侧栏服务筛选：全部 → 按服务顺序、在设置里开了额度和「额度页」的 Codex / Claude / Antigravity；
     /// 单选只看该服务；其他服务没有额度周期与额度历史，整页显示空态。
     private var quotaApps: [UsageApp] {
-        let ordered: [UsageApp] = SettingsStore.shared.orderedProviders.compactMap { provider in
-            guard SettingsStore.shared.isProviderEnabled(provider.app) else { return nil }
-            switch provider.app {
-            case .codex: return .codex
-            case .claude: return .claude
-            case .antigravity: return .antigravity
-            case .cursor, .commandCode, .opencodeGo: return nil
-            }
+        let settings = SettingsStore.shared
+        let ordered: [UsageApp] = settings.orderedProviders.compactMap { provider in
+            guard settings.effectiveQuotaPageVisibility(for: provider.app) else { return nil }
+            return provider.app.usageApp
         }
-        switch serviceFilter {
-        case .all: return ordered
-        case .codex: return ordered.contains(.codex) ? [.codex] : []
-        case .claude: return ordered.contains(.claude) ? [.claude] : []
-        case .antigravity: return ordered.contains(.antigravity) ? [.antigravity] : []
-        case .cursor, .pi, .opencode, .dsh: return []
-        }
+        guard let app = serviceFilter.usageApp else { return ordered }
+        return ordered.contains(app) ? [app] : []
+    }
+
+    /// 周期卡和历史周期由本机用量算出；「统计页」关闭的服务不再扫描，这两块不显示它，只保留额度变化。
+    private var quotaCycleApps: [UsageApp] {
+        quotaApps.filter { SettingsStore.shared.isUsageServiceVisible($0) }
+    }
+
+    /// 额度页空着是因为设置里关掉了额度或「额度页」，而不是服务本身没有额度周期。
+    /// 单选时返回该服务名；「全部」时返回 nil 名称；其余情况返回 nil。
+    private var quotaPageHiddenReason: (name: String?, hidden: Bool) {
+        guard quotaApps.isEmpty else { return (nil, false) }
+        guard let usageApp = serviceFilter.usageApp else { return (nil, true) }
+        guard let app = QuotaApp.allCases.first(where: { $0.usageApp == usageApp }),
+              QuotaProviderDescriptor.supportsQuotaPage(app)
+        else { return (nil, false) }
+        return (serviceFilter.englishLabel, true)
     }
 
     private func quotaContent(isWide: Bool) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             if quotaApps.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "gauge.with.needle")
-                        .font(.system(size: 24))
-                        .foregroundStyle(.tertiary)
-                    Text(tr("No quota data", "暂无额度数据"))
-                        .font(.system(size: 13, weight: .medium))
-                    Text(tr(
-                        "Only Codex, Claude Code, and Antigravity report quota cycles.",
-                        "只有 Codex、Claude Code 与 Antigravity 提供额度周期。"
-                    ))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: 220)
-                .ccPanel(cornerRadius: 12)
+                quotaEmptyState
             } else {
-                QuotaCycleCardsSection(apps: quotaApps, isWide: isWide)
-                QuotaCycleHistorySection(apps: quotaApps, isWide: isWide)
+                let cycleApps = quotaCycleApps
+                if !cycleApps.isEmpty {
+                    QuotaCycleCardsSection(apps: cycleApps, isWide: isWide)
+                        .zIndex(1)
+                    QuotaCycleHistorySection(apps: cycleApps, isWide: isWide)
+                }
                 quotaTimelineSection(isWide: isWide)
             }
         }
         .padding([.horizontal, .bottom], 20)
+    }
+
+    private var quotaEmptyState: some View {
+        let reason = quotaPageHiddenReason
+        let title: String = if let name = reason.name {
+            tr("\(name) is hidden on this page", "\(name) 未在额度页显示")
+        } else if reason.hidden {
+            tr("No agents shown on this page", "额度页没有要显示的服务")
+        } else {
+            tr("No quota data", "暂无额度数据")
+        }
+        let message: String = if reason.name != nil {
+            tr(
+                "Turn it on and select Quota page in Settings → Agents & Accounts.",
+                "在「设置 → 服务与账号」中开启它并点亮「额度页」后显示。"
+            )
+        } else if reason.hidden {
+            tr(
+                "Turn on Codex, Claude Code or Antigravity and select Quota page in Settings → Agents & Accounts.",
+                "在「设置 → 服务与账号」中开启 Codex、Claude Code 或 Antigravity 并点亮「额度页」后显示。"
+            )
+        } else {
+            tr(
+                "Only Codex, Claude Code, and Antigravity report quota cycles.",
+                "只有 Codex、Claude Code 与 Antigravity 提供额度周期。"
+            )
+        }
+        return VStack(spacing: 8) {
+            Image(systemName: "gauge.with.needle")
+                .font(.system(size: 24))
+                .foregroundStyle(.tertiary)
+            Text(title)
+                .font(.system(size: 13, weight: .medium))
+            Text(message)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            if reason.hidden {
+                Button(tr("Open Settings", "前往设置")) {
+                    session.settingsCategory = .services
+                    appState.mainTab = .settings
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .padding(.top, 4)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 220)
+        .ccPanel(cornerRadius: 12)
     }
 
     private func quotaTimelineSection(isWide: Bool) -> some View {
@@ -1060,7 +1110,7 @@ struct StatsView: View {
 
         return QuotaTimelineWindow(
             kind: kind,
-            currentRemaining: sample?.remainingPercent ?? roundedRemaining(snapshotWindow),
+            currentRemaining: snapshotWindow?.isCappedByWeeklyLimit == true ? 0 : (sample?.remainingPercent ?? roundedRemaining(snapshotWindow)),
             latestSampleAt: sample?.sampledAt,
             resetsAt: snapshotWindow?.resetsAt,
             periods: QuotaHistoryStore.timelinePeriods(

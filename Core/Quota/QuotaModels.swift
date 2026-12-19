@@ -35,6 +35,16 @@ nonisolated struct QuotaProviderDescriptor: Sendable, Hashable, Identifiable {
 
     var id: QuotaApp { app }
 
+    /// 主窗口额度页（当前周期卡、历史周期、额度变化）只覆盖有 5 小时 / 周额度周期的服务。
+    var supportsQuotaPage: Bool { Self.supportsQuotaPage(app) }
+
+    static func supportsQuotaPage(_ app: QuotaApp) -> Bool {
+        switch app {
+        case .codex, .claude, .antigravity: true
+        case .cursor, .commandCode, .opencodeGo: false
+        }
+    }
+
     static let allProviders: [QuotaProviderDescriptor] = [
         QuotaProviderDescriptor(
             app: .codex,
@@ -236,9 +246,20 @@ nonisolated struct QuotaWindow: Sendable, Equatable, Codable {
     var resetsAt: Date?
     /// 窗口长度（秒），可空
     var windowSeconds: Int?
+    /// 同组周额度耗尽后官方暂停 5 小时窗口（展示为受限 0%，不继承旧重置时间、不按真实耗尽发提醒）
+    var isCappedByWeeklyLimit: Bool? = nil
 
     var remainingPercent: Double {
         max(0, min(100, 100 - usedPercent))
+    }
+
+    static func cappedByWeeklyLimit(windowSeconds: Int? = 5 * 3600) -> QuotaWindow {
+        QuotaWindow(
+            usedPercent: 100,
+            resetsAt: nil,
+            windowSeconds: windowSeconds,
+            isCappedByWeeklyLimit: true
+        )
     }
 }
 
@@ -374,6 +395,12 @@ nonisolated struct QuotaSnapshot: Sendable, Equatable, Codable {
         [primaryLimit, secondaryLimit].compactMap { $0 } + auxiliaryLimits + modelLimits
     }
 
+    /// Antigravity 是否返回了独立的 `gemini-carbon-wtu-weekly` 周额度池；
+    /// 没有独立桶时（现行 Pro / Ultra 等共享分组）Carbon 计入 Gemini 共享池。
+    var hasIndependentAntigravityCarbonQuota: Bool {
+        app == .antigravity && allLimits.contains { $0.id == "gemini-carbon-wtu-weekly" }
+    }
+
     /// 计费周期起止，由任一额度的 `resetsAt - windowSeconds` 推出。
     /// Cursor 的 Total / Auto / API 共用同一个周期，不能只认 primaryLimit：
     /// Free 账号没有可用的 plan used/limit，Total 解析为 nil，周期信息只挂在 Auto 上。
@@ -407,11 +434,15 @@ nonisolated struct QuotaSnapshot: Sendable, Equatable, Codable {
             carryingReset(for: $0, previousByID: previousByID, now: now) ?? $0
         }
         // Gemini 窗口单独保活
-        if next.geminiWindow?.resetsAt == nil, !isUnstartedWindow(next.geminiWindow),
+        if next.geminiWindow?.resetsAt == nil,
+           next.geminiWindow?.isCappedByWeeklyLimit != true,
+           !isUnstartedWindow(next.geminiWindow),
            let prev = previous.geminiWindow, let reset = prev.resetsAt, reset > now {
             next.geminiWindow?.resetsAt = reset
         }
-        if next.geminiWeekly?.resetsAt == nil, !isUnstartedWindow(next.geminiWeekly),
+        if next.geminiWeekly?.resetsAt == nil,
+           next.geminiWeekly?.isCappedByWeeklyLimit != true,
+           !isUnstartedWindow(next.geminiWeekly),
            let prev = previous.geminiWeekly, let reset = prev.resetsAt, reset > now {
             next.geminiWeekly?.resetsAt = reset
         }
@@ -430,6 +461,7 @@ nonisolated struct QuotaSnapshot: Sendable, Equatable, Codable {
         now: Date
     ) -> QuotaLimit? {
         guard var limit, limit.window.resetsAt == nil,
+              limit.window.isCappedByWeeklyLimit != true,
               !isUnstartedWindow(limit.window),
               let previous = previousByID[limit.id],
               previous.kind == limit.kind,

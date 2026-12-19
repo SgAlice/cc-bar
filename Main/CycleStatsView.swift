@@ -11,6 +11,16 @@ struct QuotaCycleCardsSection: View {
     let apps: [UsageApp]
     let isWide: Bool
 
+    /// 当前鼠标悬停在底部模型/缓存构成行上的周期卡；用于拉起自定义浮层并提升层级。
+    @State private var hoveredCard: CycleCardKey?
+
+    private struct CycleCardKey: Hashable {
+        let app: UsageApp
+        let kind: QuotaLimitKind
+    }
+
+    private static let cardHeight: CGFloat = 162
+
     /// 只有显示 Codex 卡时才需要交代其他 Agent 的口径。
     private var includesOtherAgents: Bool {
         apps.contains(.codex) && !SettingsStore.shared.enabledCodexSubscriptionSources.isEmpty
@@ -43,43 +53,71 @@ struct QuotaCycleCardsSection: View {
                 }
             }
 
-            LazyVGrid(
-                columns: Array(
-                    repeating: GridItem(.flexible(), spacing: 16, alignment: .top),
-                    count: isWide ? min(2, max(1, apps.count)) : 1
-                ),
-                alignment: .leading,
-                spacing: 12
-            ) {
-                ForEach(apps, id: \.self) { app in
-                    HStack(spacing: 8) {
-                        currentCycleCard(app: app, kind: .fiveHour)
-                        currentCycleCard(app: app, kind: .weekly)
+            let columns = isWide ? min(2, max(1, apps.count)) : 1
+            let rows = stride(from: 0, to: apps.count, by: columns).map {
+                Array(apps[$0..<min($0 + columns, apps.count)])
+            }
+            // 用普通 VStack + HStack 替代 LazyVGrid（最多 3 个服务）：LazyVGrid 会忽略跨行 zIndex，
+            // 会导致第一行卡片向下弹出的悬浮明细被第二行卡片盖住。
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, rowApps in
+                    let rowHovered = rowApps.contains { hoveredCard?.app == $0 }
+                    HStack(alignment: .top, spacing: 16) {
+                        ForEach(rowApps, id: \.self) { app in
+                            HStack(spacing: 8) {
+                                currentCycleCard(app: app, kind: .fiveHour)
+                                currentCycleCard(app: app, kind: .weekly)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .zIndex(hoveredCard?.app == app ? 10 : 0)
+                        }
+                        if rowApps.count < columns {
+                            ForEach(0..<(columns - rowApps.count), id: \.self) { _ in
+                                Color.clear
+                                    .frame(maxWidth: .infinity, minHeight: 1, maxHeight: 1)
+                                    .allowsHitTesting(false)
+                            }
+                        }
                     }
+                    .zIndex(rowHovered ? 10 : 0)
                 }
             }
         }
+        .onDisappear { hoveredCard = nil }
     }
 
     private func currentCycleCard(app: UsageApp, kind: QuotaLimitKind) -> some View {
-        Group {
-            if let summary = currentSummary(app: app, kind: kind) {
-                cycleCardBody(summary, app: app, kind: kind)
+        let cardKey = CycleCardKey(app: app, kind: kind)
+        let summary = currentSummary(app: app, kind: kind)
+        let isHovered = hoveredCard == cardKey
+        return Group {
+            if let summary {
+                cycleCardBody(summary, app: app, kind: kind, cardKey: cardKey, isHovered: isHovered)
             } else {
                 cycleCardEmptyState(app: app, kind: kind)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .frame(height: 140)
+        .frame(height: Self.cardHeight)
         .ccPanel(cornerRadius: 12)
+        .overlay(alignment: .top) {
+            if isHovered, let summary {
+                QuotaCycleModelMixOverlay(app: app, summary: summary)
+                    .offset(y: Self.cardHeight + 6)
+                    .allowsHitTesting(false)
+            }
+        }
+        .zIndex(isHovered ? 10 : 0)
     }
 
-    /// 卡主体：标签行 → 用满预估主数字 + 说明 → 额度进度条 → 已用行。
+    /// 卡主体：标签行 → 用满预估主数字 + 说明 → 额度进度条 → 已用行 → 模型与缓存行。
     /// 间距两档：外边距与分组间 14pt，组内 8pt（主数字与说明 2pt 视为一体）。
     private func cycleCardBody(
         _ summary: CycleUsageSummary,
         app: UsageApp,
-        kind: QuotaLimitKind
+        kind: QuotaLimitKind,
+        cardKey: CycleCardKey,
+        isHovered: Bool
     ) -> some View {
         let usedPercent = max(0, min(100, summary.cycle.latestUsedPercent))
         let color = officialColor(remaining: 100 - usedPercent)
@@ -137,27 +175,114 @@ struct QuotaCycleCardsSection: View {
             VStack(alignment: .leading, spacing: 8) {
                 ProgressBar(value: usedPercent / 100, tint: color, height: 6)
 
-                HStack(alignment: .firstTextBaseline) {
-                    // 只算当前额度段：Claude 周内重置不换周期，重置前的用量不再计入，与进度条对应。
-                    Text("\(StatsFormatter.compactToken(summary.currentAllowanceTotals.totalTokens)) Tokens · \(StatsFormatter.tierCostWhole(summary.currentAllowanceTotals.costUSD, hasUnpricedUsage: summary.currentAllowanceTotals.hasUnpricedUsage))")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                    Spacer(minLength: 6)
-                    // 显式标出「已用」，避免与下方时间线的「剩余 %」方向混淆；颜色仍按剩余状态表达。
-                    Text(tr(String(format: "%.0f%% used", usedPercent), String(format: "已用 %.0f%%", usedPercent)))
-                        .font(.system(size: 11, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(color)
-                        .lineLimit(1)
-                        .fixedSize()
-                        .help(tr("Quota usage percentage reported officially.", "官方返回的额度已用比例。"))
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .firstTextBaseline) {
+                        // 只算当前额度段：Claude 周内重置不换周期，重置前的用量不再计入，与进度条对应。
+                        Text("\(StatsFormatter.compactToken(summary.currentAllowanceTotals.totalTokens)) Tokens · \(StatsFormatter.tierCostWhole(summary.currentAllowanceTotals.costUSD, hasUnpricedUsage: summary.currentAllowanceTotals.hasUnpricedUsage))")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Spacer(minLength: 6)
+                        // 显式标出「已用」，避免与下方时间线的「剩余 %」方向混淆；颜色仍按剩余状态表达。
+                        Text(tr(String(format: "%.0f%% used", usedPercent), String(format: "已用 %.0f%%", usedPercent)))
+                            .font(.system(size: 11, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(color)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .help(tr("Quota usage percentage reported officially.", "官方返回的额度已用比例。"))
+                    }
+
+                    cycleCardCompositionRow(summary, app: app, cardKey: cardKey, isHovered: isHovered)
                 }
             }
         }
         .padding(14)
+    }
+
+    /// 卡片底部构成行：左侧当前额度段前 2 个模型占比（其余合并为「其他」），右侧缓存命中率。
+    /// 悬停整行即时拉起下方明细浮层（不依赖系统 `.help()`，避免菜单栏 App 下不触发或延迟过长）。
+    /// 固定 14pt 高度，当前额度段无本机用量时透明占位，保证同行四张卡进度条水平对齐。
+    @ViewBuilder
+    private func cycleCardCompositionRow(
+        _ summary: CycleUsageSummary,
+        app: UsageApp,
+        cardKey: CycleCardKey,
+        isHovered: Bool
+    ) -> some View {
+        let shares = summary.currentAllowanceModelShares
+        let hasCache = summary.currentAllowanceTotals.inputWithCacheTokens > 0
+        if !shares.isEmpty || hasCache {
+            let display = CycleModelShareDisplay.summarize(shares, maxVisible: 2)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if !display.visible.isEmpty {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        ForEach(Array(display.visible.enumerated()), id: \.element.id) { index, item in
+                            if index > 0 {
+                                Text("·")
+                                    .fixedSize()
+                            }
+                            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                                Text(CycleModelShareDisplay.shortName(item.model, for: app))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                    .truncationMode(.tail)
+                                Text(StatsFormatter.percent(item.share))
+                                    .monospacedDigit()
+                                    .fixedSize()
+                            }
+                        }
+                        if let otherShare = display.otherShare {
+                            Text("·")
+                                .fixedSize()
+                            Text("\(tr("Other", "其他")) \(StatsFormatter.percent(otherShare))")
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(isHovered ? .secondary : .tertiary)
+                }
+
+                Spacer(minLength: 6)
+
+                if hasCache {
+                    let rate = summary.currentAllowanceTotals.cacheHitRate
+                    Text(tr(
+                        "Cache \(StatsFormatter.percent(rate))",
+                        "缓存 \(StatsFormatter.percent(rate))"
+                    ))
+                    .font(.system(size: 10.5))
+                    .monospacedDigit()
+                    .foregroundStyle(isHovered ? .secondary : .tertiary)
+                    .lineLimit(1)
+                    .fixedSize()
+                }
+            }
+            .frame(height: 14, alignment: .leading)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(isHovered ? Color.primary.opacity(0.06) : Color.clear)
+            )
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                if hovering {
+                    hoveredCard = cardKey
+                } else if hoveredCard == cardKey {
+                    hoveredCard = nil
+                }
+            }
+            .padding(.horizontal, -6)
+            .padding(.vertical, -3)
+        } else {
+            Color.clear
+                .frame(height: 14)
+        }
     }
 
     private func officialColor(remaining: Double) -> Color {
@@ -294,6 +419,8 @@ private extension AppState {
                 )
                 : [],
             bridgeCoverageStart: bridge.coverageStart,
+            antigravityHasIndependentCarbonQuota: quotaSnapshot(for: .antigravity)?
+                .hasIndependentAntigravityCarbonQuota ?? false,
             now: now
         )
     }
@@ -509,7 +636,7 @@ private struct QuotaCycleHistoryPanel: View {
                     let centerX = plot.minX + x
                     let fitsRight = centerX + gap + QuotaCycleHistoryTooltip.width <= plot.maxX
                     let left = fitsRight ? centerX + gap : max(0, centerX - gap - QuotaCycleHistoryTooltip.width)
-                    QuotaCycleHistoryTooltip(summary: selected, kind: kind, lowObservation: isLowObservation(selected))
+                    QuotaCycleHistoryTooltip(app: app, summary: selected, kind: kind, lowObservation: isLowObservation(selected))
                         .offset(x: left)
                         .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
                 }
@@ -586,15 +713,93 @@ private struct QuotaCycleHistoryPanel: View {
     }
 }
 
-/// 历史周期柱的悬浮明细：周期 → 用满预估 / 实际 → 官方已用比例与数据提示。样式同用量柱状图浮层。
-private struct QuotaCycleHistoryTooltip: View {
-    static let width: CGFloat = 200
+/// 周期卡底部模型/缓存行悬停时展示的即时浮层：列出当前额度段全部模型的占比、Tokens、费用和缓存命中率。
+private struct QuotaCycleModelMixOverlay: View {
+    let app: UsageApp
+    let summary: CycleUsageSummary
 
+    var body: some View {
+        let shares = summary.currentAllowanceModelShares
+        let hasTotalCache = summary.currentAllowanceTotals.inputWithCacheTokens > 0
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(CycleModelShareDisplay.headerTitle(for: summary.currentAllowanceModelShareBasis))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                if hasTotalCache {
+                    let rate = StatsFormatter.sharePercent(summary.currentAllowanceTotals.cacheHitRate)
+                    Text(tr("Cache \(rate)", "缓存 \(rate)"))
+                        .font(.system(size: 10.5))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            }
+
+            if !shares.isEmpty {
+                Divider()
+                ForEach(shares) { item in
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(CycleModelShareDisplay.shortName(item.model, for: app))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 6)
+                            Text(StatsFormatter.sharePercent(item.share))
+                                .font(.system(size: 11, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                        Text(modelDetailLine(item))
+                            .font(.system(size: 10))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .ccPanelStroke(cornerRadius: 8)
+        .shadow(color: Color.black.opacity(0.12), radius: 8, y: 4)
+    }
+
+    private func modelDetailLine(_ item: CycleModelShare) -> String {
+        var parts = [
+            "\(StatsFormatter.compactToken(item.totals.totalTokens)) Tokens",
+            StatsFormatter.cost(item.totals.costUSD),
+        ]
+        if item.totals.inputWithCacheTokens > 0 {
+            let cache = StatsFormatter.sharePercent(item.totals.cacheHitRate)
+            parts.append(tr("Cache \(cache)", "缓存 \(cache)"))
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// 历史周期柱的悬浮明细：周期 → 用满预估 / 实际 → 官方已用比例、缓存命中率、模型占比与数据提示。样式同用量柱状图浮层。
+private struct QuotaCycleHistoryTooltip: View {
+    static let width: CGFloat = 236
+
+    let app: UsageApp
     let summary: CycleUsageSummary
     let kind: QuotaLimitKind
     let lowObservation: Bool
 
     var body: some View {
+        let modelDisplay = CycleModelShareDisplay.summarize(summary.modelShares, maxVisible: 3)
         VStack(alignment: .leading, spacing: 6) {
             Text(CycleHistoryFormat.period(summary.cycle, kind: kind))
                 .font(.system(size: 11))
@@ -610,12 +815,28 @@ private struct QuotaCycleHistoryTooltip: View {
                 value: CycleHistoryFormat.percent(summary.cycleObservedPercent),
                 emphasized: false
             )
+            if summary.totals.inputWithCacheTokens > 0 {
+                row(
+                    label: tr("Cache hit rate", "缓存命中率"),
+                    value: StatsFormatter.sharePercent(summary.totals.cacheHitRate),
+                    emphasized: false
+                )
+            }
             if summary.cycle.extraResetCount > 0 {
                 row(
                     label: tr("Mid-cycle resets", "周期内重置"),
                     value: "\(summary.cycle.extraResetCount)",
                     emphasized: false
                 )
+            }
+            if !modelDisplay.visible.isEmpty {
+                Divider()
+                ForEach(modelDisplay.visible) { item in
+                    modelRow(name: CycleModelShareDisplay.shortName(item.model, for: app), share: item.share)
+                }
+                if let otherShare = modelDisplay.otherShare {
+                    modelRow(name: tr("Other", "其他"), share: otherShare)
+                }
             }
             if lowObservation {
                 note(tr("Low usage, estimate is rough.", "已用比例低，预估偏差大。"))
@@ -646,11 +867,73 @@ private struct QuotaCycleHistoryTooltip: View {
         .foregroundStyle(emphasized ? .primary : .secondary)
     }
 
+    private func modelRow(name: String, share: Double) -> some View {
+        HStack(spacing: 8) {
+            Text(name)
+                .font(.system(size: 10.5))
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 6)
+            Text(StatsFormatter.percent(share))
+                .font(.system(size: 10.5))
+                .monospacedDigit()
+                .lineLimit(1)
+                .fixedSize()
+        }
+        .foregroundStyle(.secondary)
+    }
+
     private func note(_ text: String) -> some View {
         Text(text)
             .font(.system(size: 10.5))
             .foregroundStyle(.tertiary)
             .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// 周期卡与历史周期悬浮明细共用的模型占比展示归并：保留前 `maxVisible` 个模型，其余合并为「其他」。
+enum CycleModelShareDisplay {
+    struct Summary: Equatable {
+        let visible: [CycleModelShare]
+        /// 超过 `maxVisible` 且剩余占比 > 0 时的汇总占比；否则为 nil。
+        let otherShare: Double?
+    }
+
+    static func summarize(_ shares: [CycleModelShare], maxVisible: Int) -> Summary {
+        guard maxVisible > 0, !shares.isEmpty else {
+            return Summary(visible: [], otherShare: nil)
+        }
+        let visible = Array(shares.prefix(maxVisible))
+        guard shares.count > maxVisible else {
+            return Summary(visible: visible, otherShare: nil)
+        }
+        let rest = shares.dropFirst(maxVisible).reduce(0.0) { $0 + $1.share }
+        return Summary(visible: visible, otherShare: rest > 0 ? min(1, rest) : nil)
+    }
+
+    /// 去掉卡片标题已标明的服务模型前缀（Claude 去 `claude-`，Antigravity Gemini 去 `gemini-`），
+    /// 避免在紧凑周期卡与悬浮明细中重复占用空间；去掉后为空时保留原名。
+    static func shortName(_ model: String, for app: UsageApp) -> String {
+        let prefix: String? = switch app {
+        case .claude: "claude-"
+        case .antigravity: "gemini-"
+        case .codex, .cursor, .pi, .opencode, .dsh: nil
+        }
+        guard let prefix,
+              model.count > prefix.count,
+              model.lowercased().hasPrefix(prefix)
+        else { return model }
+        return String(model.dropFirst(prefix.count))
+    }
+
+    @MainActor
+    static func headerTitle(for basis: CycleModelShareBasis) -> String {
+        switch basis {
+        case .cost:
+            return tr("Model mix (by cost)", "模型构成（按费用占比）")
+        case .tokens:
+            return tr("Model mix (by tokens)", "模型构成（按 Tokens 占比）")
+        }
     }
 }
 

@@ -33,6 +33,29 @@ nonisolated enum AntigravityQuotaClient {
         var drained: Bool
     }
 
+    /// `agy login --status` 的结论。只有明确未登录才算 `.signedOut`；旧版 agy 不支持该命令、超时等都算 `.unknown`。
+    enum CLILoginStatus: Sendable, Equatable {
+        case signedIn
+        case signedOut
+        case unknown
+    }
+
+    /// 启动 agy 的沙箱：禁止它及其子进程执行 `open` / `osascript`，也禁止经 LaunchServices 打开 URL 或 App。
+    /// agy 登录失效时会自己拉起浏览器登录页（不看 `BROWSER`），cc-bar 不允许出现这种行为。
+    static let sandboxExecutable = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+    static let noBrowserSandboxProfile = """
+        (version 1)
+        (allow default)
+        (deny process-exec (literal "/usr/bin/open"))
+        (deny process-exec (literal "/usr/bin/osascript"))
+        (deny lsopen)
+        """
+
+    /// 所有 agy 调用都经沙箱启动，返回实际要执行的程序与参数。
+    static func sandboxedInvocation(executable: URL, arguments: [String]) -> (executable: URL, arguments: [String]) {
+        (sandboxExecutable, ["-p", noBrowserSandboxProfile, executable.path] + arguments)
+    }
+
     static func isCLIAvailable() -> Bool {
         cliExecutable() != nil
     }
@@ -43,7 +66,7 @@ nonisolated enum AntigravityQuotaClient {
 
     // MARK: - CLI 查询（仅调用官方 agy）
 
-    private actor CLIQuery {
+    actor CLIQuery {
         static let shared = CLIQuery()
         private var failedSession: String?
         private var failedAt: Date?
@@ -51,22 +74,54 @@ nonisolated enum AntigravityQuotaClient {
 
         private static let signedOutDefaultsKey = "antigravityCLISignedOutTokenSignatureV1"
         /// 确认 agy 登录失效时其凭据（钥匙串或文件）的签名。凭据变化后才再调用 agy；持久化，重启后不再试。
-        private var signedOutSignature = UserDefaults.standard.string(forKey: CLIQuery.signedOutDefaultsKey)
+        private var signedOutSignature: String?
+
+        private let defaults: UserDefaults
+        private let loadCLITokenHandler: @Sendable () async -> AntigravityCredentials.CLITokenLoad
+        private let cliExecutableHandler: @Sendable () -> URL?
+        private let proxyEnvironmentHandler: @Sendable () -> [String: String]?
+        private let runCLIHandler: @Sendable (URL, [String: String]) -> CLIRun
+        private let loginStatusHandler: @Sendable (URL, [String: String]) -> CLILoginStatus
+
+        init(
+            defaults: UserDefaults = .standard,
+            loadCLIToken: @escaping @Sendable () async -> AntigravityCredentials.CLITokenLoad = {
+                await Task.detached(priority: .utility) { AntigravityCredentials.loadCLIToken() }.value
+            },
+            cliExecutable: @escaping @Sendable () -> URL? = { AntigravityQuotaClient.cliExecutable() },
+            proxyEnvironment: @escaping @Sendable () -> [String: String]? = {
+                NetworkProxy.subprocessEnvironment(base: ProcessInfo.processInfo.environment)
+            },
+            runCLI: @escaping @Sendable (URL, [String: String]) -> CLIRun = { executable, environment in
+                AntigravityQuotaClient.runCLI(executable: executable, environment: environment)
+            },
+            loginStatus: @escaping @Sendable (URL, [String: String]) -> CLILoginStatus = { executable, environment in
+                AntigravityQuotaClient.checkLoginStatus(executable: executable, environment: environment)
+            }
+        ) {
+            self.defaults = defaults
+            self.signedOutSignature = defaults.string(forKey: Self.signedOutDefaultsKey)
+            self.loadCLITokenHandler = loadCLIToken
+            self.cliExecutableHandler = cliExecutable
+            self.proxyEnvironmentHandler = proxyEnvironment
+            self.runCLIHandler = runCLI
+            self.loginStatusHandler = loginStatus
+        }
 
         func fetch(sessionKey: String, force: Bool) async -> CLIResult {
             if !force, failedSession == sessionKey, let failedAt, Date().timeIntervalSince(failedAt) < 15 * 60 {
                 return .failure(lastError)
             }
-            guard let executable = AntigravityQuotaClient.cliExecutable() else {
+            guard let executable = cliExecutableHandler() else {
                 return .cliMissing
             }
             // 代理配置不可用时不让 agy 绕开代理直连。
-            guard let environment = NetworkProxy.subprocessEnvironment(base: ProcessInfo.processInfo.environment) else {
+            guard let environment = proxyEnvironmentHandler() else {
                 return .failure(.network(.proxyUnavailable))
             }
             // 仅在存在钥匙串 / CLI 登录态时调用 agy，防止未登录时唤醒浏览器登录页。
             let token: AntigravityCredentials.CLIToken
-            switch await Self.loadCLIToken() {
+            switch await loadCLITokenHandler() {
             case .found(let found):
                 token = found
             case .missing:
@@ -75,7 +130,7 @@ nonisolated enum AntigravityQuotaClient {
                 recordFailure(error, sessionKey: sessionKey, detail: "keychain read failed")
                 return .failure(error)
             }
-            if token.signature == signedOutSignature {
+            if !force, token.signature == signedOutSignature {
                 return .signedOut
             }
             if token.refreshToken == nil, !token.isValid {
@@ -83,9 +138,19 @@ nonisolated enum AntigravityQuotaClient {
                 return .signedOut
             }
 
-            let tokenWasValid = token.isValid
+            // 先用 `agy login --status` 确认登录态；明确未登录就不再跑 `/usage`。
+            let statusHandler = loginStatusHandler
+            let status = await Task.detached(priority: .utility) {
+                statusHandler(executable, environment)
+            }.value
+            if status == .signedOut {
+                markSignedOut(token.signature)
+                return .signedOut
+            }
+
+            let handler = runCLIHandler
             let run = await Task.detached(priority: .utility) {
-                AntigravityQuotaClient.runCLI(executable: executable, environment: environment)
+                handler(executable, environment)
             }.value
             let result = AntigravityQuotaClient.evaluateCLIRun(run)
             switch result {
@@ -94,7 +159,7 @@ nonisolated enum AntigravityQuotaClient {
                 failedAt = nil
                 if signedOutSignature != nil {
                     signedOutSignature = nil
-                    UserDefaults.standard.removeObject(forKey: Self.signedOutDefaultsKey)
+                    defaults.removeObject(forKey: Self.signedOutDefaultsKey)
                 }
                 return .success(snapshot)
             case .failure(let error):
@@ -102,11 +167,7 @@ nonisolated enum AntigravityQuotaClient {
                     markSignedOut(token.signature)
                     return .signedOut
                 }
-                // token 本就过期且调用 agy 后仍未续期成功：视为登录失效，停调用直到重新登录。
-                if !tokenWasValid, case .found(let current) = await Self.loadCLIToken(), !current.isValid {
-                    markSignedOut(current.signature)
-                    return .signedOut
-                }
+                // 超时、429、网络瞬断等非登录错误哪怕遇到 access_token 暂过期也不能误判为已登出，否则会锁死 agy。
                 recordFailure(error, sessionKey: sessionKey, detail: AntigravityQuotaClient.describe(run))
                 return .failure(error)
             }
@@ -123,12 +184,8 @@ nonisolated enum AntigravityQuotaClient {
 
         private func markSignedOut(_ signature: String) {
             signedOutSignature = signature
-            UserDefaults.standard.set(signature, forKey: Self.signedOutDefaultsKey)
+            defaults.set(signature, forKey: Self.signedOutDefaultsKey)
             AppLog.info(.credentials, "antigravity CLI signed out; agy skipped until its credential changes")
-        }
-
-        private static func loadCLIToken() async -> AntigravityCredentials.CLITokenLoad {
-            await Task.detached(priority: .utility) { AntigravityCredentials.loadCLIToken() }.value
         }
     }
 
@@ -203,9 +260,50 @@ nonisolated enum AntigravityQuotaClient {
     }
 
     private static func runCLI(executable: URL, environment: [String: String]) -> CLIRun {
+        runSandboxedCLI(
+            executable: executable,
+            arguments: ["-p", "/usage", "--output-format", "json", "--log-file", "/dev/null"],
+            environment: environment,
+            timeout: 30
+        )
+    }
+
+    /// 在沙箱里执行 `agy login --status`，只读判断登录态。
+    private static func checkLoginStatus(executable: URL, environment: [String: String]) -> CLILoginStatus {
+        evaluateLoginStatus(runSandboxedCLI(
+            executable: executable,
+            arguments: ["login", "--status"],
+            environment: environment,
+            timeout: 10
+        ))
+    }
+
+    /// 退出码 0 为已登录，1 为未登录（agy 帮助里的约定）。带用法 / 未知参数提示的输出说明 agy 版本不支持该命令，按未知处理。
+    static func evaluateLoginStatus(_ run: CLIRun) -> CLILoginStatus {
+        guard !run.timedOut, let exitStatus = run.exitStatus else { return .unknown }
+        if exitStatus == 0 { return .signedIn }
+        guard exitStatus == 1 else { return .unknown }
+        let text = [run.data, run.errorData].compactMap { $0.flatMap { String(data: $0, encoding: .utf8) } }
+            .joined(separator: " ").lowercased()
+        let unsupported = ["unknown", "usage:", "not defined", "invalid", "unrecognized"].contains(where: text.contains)
+        return unsupported ? .unknown : .signedOut
+    }
+
+    private static func runSandboxedCLI(
+        executable: URL,
+        arguments: [String],
+        environment: [String: String],
+        timeout: TimeInterval
+    ) -> CLIRun {
+        // 沙箱不可用时不启动 agy，宁可查不到额度也不让它有机会打开浏览器。
+        guard FileManager.default.isExecutableFile(atPath: sandboxExecutable.path) else {
+            AppLog.warn(.quota, "antigravity CLI not started: sandbox-exec unavailable")
+            return CLIRun(data: nil, errorData: nil, exitStatus: nil, timedOut: false, drained: false)
+        }
+        let invocation = sandboxedInvocation(executable: executable, arguments: arguments)
         let process = Process()
-        process.executableURL = executable
-        process.arguments = ["-p", "/usage", "--output-format", "json", "--log-file", "/dev/null"]
+        process.executableURL = invocation.executable
+        process.arguments = invocation.arguments
         var environment = environment
         environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
         environment["BROWSER"] = "/usr/bin/true"
@@ -244,7 +342,7 @@ nonisolated enum AntigravityQuotaClient {
             drain(handle: errorOutput.fileHandleForReading, into: errorBuffer, onOverflow: {})
         }
 
-        let timedOut = completed.wait(timeout: .now() + 30) == .timedOut
+        let timedOut = completed.wait(timeout: .now() + timeout) == .timedOut
         if timedOut {
             process.terminate()
             if completed.wait(timeout: .now() + 0.5) == .timedOut {
@@ -492,18 +590,47 @@ nonisolated enum AntigravityQuotaClient {
         var planType: String?
     }
 
+    private static func isGeminiBucket(id: String, groupName: String) -> Bool {
+        if id.hasPrefix("gemini") { return true }
+        if id.hasPrefix("3p") || id.hasPrefix("third") || id.hasPrefix("claude") || id.hasPrefix("gpt") {
+            return false
+        }
+        return groupName.contains("gemini")
+    }
+
     private static func parseGroups(_ groups: [[String: Any]], fetchedAt: Date) -> GroupParsed {
         var result = GroupParsed()
+        var disabledFiveHour = false
+        var disabledGeminiFiveHour = false
         for group in groups {
             guard let groupBuckets = group["buckets"] as? [[String: Any]] else { continue }
             let groupName = ((group["displayName"] as? String) ?? "").lowercased()
             for bucket in groupBuckets {
-                guard bucket["disabled"] as? Bool != true,
-                      let remaining = remainingFraction(in: bucket), remaining.isFinite,
-                      (0...1).contains(remaining) else { continue }
                 let id = (bucket["bucketId"] as? String ?? "").lowercased()
                 let name = (bucket["displayName"] as? String ?? "").lowercased()
                 let windowTag = (bucket["window"] as? String ?? "").lowercased()
+                let isGemini = isGeminiBucket(id: id, groupName: groupName)
+                let isWeekly = id.contains("week") || windowTag.contains("week") || name.contains("week")
+                let isFiveHour = windowTag == "5h"
+                    || id.contains("5h")
+                    || name.contains("5h")
+                    || name.contains("5-hour")
+                    || name.contains("5 hour")
+                    || name.contains("five hour")
+
+                if bucket["disabled"] as? Bool == true {
+                    if id != "gemini-argon-wtu-weekly", id != "gemini-carbon-wtu-weekly", !isWeekly, isFiveHour {
+                        if isGemini {
+                            disabledGeminiFiveHour = true
+                        } else {
+                            disabledFiveHour = true
+                        }
+                    }
+                    continue
+                }
+
+                guard let remaining = remainingFraction(in: bucket), remaining.isFinite,
+                      (0...1).contains(remaining) else { continue }
                 let reset = resetDate(value: bucket["resetTime"])
 
                 if id == "gemini-argon-wtu-weekly" {
@@ -515,15 +642,6 @@ nonisolated enum AntigravityQuotaClient {
                     continue
                 }
 
-                let isGemini: Bool
-                if id.hasPrefix("gemini") {
-                    isGemini = true
-                } else if id.hasPrefix("3p") || id.hasPrefix("third") || id.hasPrefix("claude") || id.hasPrefix("gpt") {
-                    isGemini = false
-                } else {
-                    isGemini = groupName.contains("gemini")
-                }
-                let isWeekly = id.contains("week") || windowTag.contains("week") || name.contains("week")
                 if isGemini {
                     if isWeekly {
                         adoptMin(&result.geminiWeekly, remaining: remaining, reset: reset, windowSeconds: 7 * 24 * 3600)
@@ -536,6 +654,18 @@ nonisolated enum AntigravityQuotaClient {
                     adoptMin(&result.fiveHour, remaining: remaining, reset: reset, windowSeconds: 5 * 3600)
                 }
             }
+        }
+        // 周额度用尽后，官方会把同组 5 小时桶置为 disabled（且仍带 remaining_fraction=1、reset_time=nil）。
+        // 这时保留 5 小时行并标记为受周限停用，未达周限或非 5 小时禁用桶仍跳过。
+        if result.fiveHour == nil, disabledFiveHour,
+           let weekly = result.weekly, weekly.remainingPercent <= 0.01
+        {
+            result.fiveHour = .cappedByWeeklyLimit(windowSeconds: 5 * 3600)
+        }
+        if result.geminiWindow == nil, disabledGeminiFiveHour,
+           let geminiWeekly = result.geminiWeekly, geminiWeekly.remainingPercent <= 0.01
+        {
+            result.geminiWindow = .cappedByWeeklyLimit(windowSeconds: 5 * 3600)
         }
         return result
     }

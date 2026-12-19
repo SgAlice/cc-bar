@@ -368,6 +368,8 @@ final class AppState {
         let settings = SettingsStore.shared
         guard !isPreparingForTermination, settings.quotaAlertRuntimeVersion == observation.settingsVersion else { return nil }
         let app = observation.raw.app
+        // 设置页按服务关闭的提醒；导入的 Codex 账号跟随 Codex 的开关。
+        guard settings.isQuotaAlertEnabled(for: app) else { return nil }
         if observation.entry == "primary:\(app.rawValue)" {
             guard settings.isQuotaActive(for: app), primaryQuotaAlertVersion(for: app) == observation.entryVersion,
                   primaryQuotaAlertIdentity(for: app) == observation.identity else { return nil }
@@ -436,6 +438,12 @@ final class AppState {
     /// popover 用它统一驱动刷新按钮的转圈动画,让两个入口的视觉反馈一致。
     /// 周期性后台刷新(Scheduler 的 quotaLoop/usageLoop)不走 `refreshNow()`,不会触发这个信号。
     var isRefreshing: Bool { refreshInFlight != nil }
+
+    /// 是否有一次额度刷新批次正在进行。手动刷新和 Scheduler 定时刷新都会经过
+    /// `refreshQuotas()`,批次在最后一个 Provider 的请求结束后退出。它不包含
+    /// `refreshNow()` 之后的本地用量扫描和 statuspage 请求,Popover 副标题用它
+    /// 判断"额度是否仍在刷新",避免把非额度请求的耗时也算进刷新中。
+    var isRefreshingQuotas: Bool { quotaRefreshBatchDepth > 0 }
 
     private var terminationRequested = false
     private var activeStateOperations = 0
@@ -2024,6 +2032,7 @@ final class AppState {
         resetPrimaryQuotaRefreshState(.antigravity)
         quotaCache.antigravity = nil
         saveQuotaCache()
+        usageService.refreshAntigravityTodayCost()
     }
 
     private func loadCursor() async {
@@ -2757,6 +2766,7 @@ final class AppState {
             recordClaudeQuotaHistory(snapshot: mergedSnapshot, sampledAt: updatedAt)
         case .antigravity:
             recordAntigravityQuotaHistory(snapshot: mergedSnapshot, sampledAt: updatedAt)
+            usageService.refreshAntigravityTodayCost()
         case .cursor, .commandCode, .opencodeGo:
             break
         }
@@ -3075,6 +3085,9 @@ final class AppState {
     /// "大概几点出的问题"对上。
     private func format(window w: QuotaWindow) -> String {
         let pct = String(format: "%.1f%% left", w.remainingPercent)
+        if w.isCappedByWeeklyLimit == true {
+            return "\(pct) (weekly cap)"
+        }
         return "\(pct) (resets \(logStamp(w.resetsAt)))"
     }
 
